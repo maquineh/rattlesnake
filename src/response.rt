@@ -1,0 +1,164 @@
+use crate::policy;
+use crate::request::{Pairs, find_header, token};
+
+pub struct Response {
+    code: u16,
+    media: &'static str,
+    headers: Pairs,
+    data: String,
+}
+
+pub fn text<T: Into<String>>(body: T) -> Response {
+    Response {
+        code: 200,
+        media: "text/plain; charset=utf-8",
+        headers: Vec::new(),
+        data: body.into(),
+    }
+}
+
+pub fn html<T: Into<String>>(body: T) -> Response {
+    let mut res = text(body);
+    res.media = "text/html; charset=utf-8";
+    res
+}
+
+// Recebe JSON já serializado. Use json_string para valores de texto dinâmicos.
+pub fn json<T: Into<String>>(body: T) -> Response {
+    let mut res = text(body);
+    res.media = "application/json";
+    res
+}
+
+pub fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        205 => "Reset Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "",
+    }
+}
+
+impl Response {
+    pub fn status(&self) -> u16 {
+        self.code
+    }
+    pub fn body(&self) -> &str {
+        self.data.as_str()
+    }
+    pub fn content_type(&self) -> &str {
+        self.media
+    }
+    pub fn header(&self, name: &str) -> Option<&str> {
+        if name.eq_ignore_ascii_case("content-type") {
+            Some(self.media)
+        } else {
+            find_header(&self.headers, name)
+        }
+    }
+
+    pub fn with_status(mut self, code: u16) -> Response {
+        if !policy::valid_status(code) {
+            return Response::error(500);
+        }
+        self.code = code;
+        if !policy::send_payload(false, code) {
+            self.data.clear();
+        }
+        self
+    }
+
+    // Campos de enquadramento e tipo são de responsabilidade do servidor.
+    pub fn set_header(&mut self, name: &str, value: &str) -> bool {
+        if !token(name) || !value.bytes().all(policy::field_byte) {
+            return false;
+        }
+        for reserved in [
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Content-Type",
+            "Trailer",
+            "Upgrade",
+        ] {
+            if name.eq_ignore_ascii_case(reserved) {
+                return false;
+            }
+        }
+        for (key, old) in &mut self.headers {
+            if key.eq_ignore_ascii_case(name) {
+                *old = value.to_owned();
+                return true;
+            }
+        }
+        self.headers.push((name.to_owned(), value.to_owned()));
+        true
+    }
+
+    pub(crate) fn error(code: u16) -> Response {
+        text(reason(code)).with_status(code)
+    }
+
+    pub(crate) fn head(&self) -> String {
+        let code = self.code;
+        let mut data = format!(
+            "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+            code,
+            reason(code)
+        );
+        if code != 204 && code != 304 {
+            data.push_str(&format!("Content-Length: {}\r\n", self.data.len()));
+        }
+        if policy::send_payload(false, code) {
+            data.push_str(&format!("Content-Type: {}\r\n", self.media));
+        }
+        for (key, value) in &self.headers {
+            data.push_str(&format!("{}: {}\r\n", key, value));
+        }
+        data.push_str("\r\n");
+        data
+    }
+}

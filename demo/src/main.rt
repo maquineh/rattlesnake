@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+
+use rattlesnake::{App, html, json, json_string, text};
+
+fn main() {
+    let mut app = App::new();
+
+    app.get("/", |_| text("Rattlesnake"));
+    app.get("/ola/:nome", |req| {
+        let nome = req.param("nome").unwrap_or("mundo");
+        text(format!("Olá, {}!", nome))
+    });
+    app.get("/health", |_| json(r#"{"ok":true}"#));
+    app.get("/busca", |req| {
+        let termo = req.query("q").unwrap_or("");
+        json(format!("{{\"q\":{}}}", json_string(termo)))
+    });
+    app.get("/docs/*item", |req| text(req.param("item").unwrap_or("")));
+    app.get("/sobre", |_| {
+        html("<h1>Rattlesnake</h1><p>HTTP em Rattle.</p>")
+    });
+
+    app.post("/echo", |req| match req.body() {
+        Some(data) => text(data),
+        None => text("Envie texto em UTF-8").with_status(415),
+    });
+
+    app.after(|_, res| {
+        res.set_header("X-Framework", "Rattlesnake");
+    });
+    app.not_found(|_| json(r#"{"erro":"Rota inexistente"}"#));
+
+    let port = std::env::args().nth(1).unwrap_or_else(|| "4567".to_owned());
+    app.run(port.parse::<u16>().expect("Porta inválida"))
+        .expect("Falha ao iniciar o servidor");
+}

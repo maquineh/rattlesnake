@@ -1,0 +1,208 @@
+use crate::request::{Pairs, token};
+use crate::{Request, Response, text};
+
+type Handler = fn(&Request) -> Response;
+type Before = fn(&Request) -> Option<Response>;
+type After = fn(&Request, &mut Response);
+
+enum Part {
+    Literal(&'static str),
+    Capture(&'static str),
+    Splat(&'static str),
+}
+
+struct Route {
+    method: &'static str,
+    parts: Vec<Part>,
+    handler: Handler,
+}
+
+impl Route {
+    fn new(method: &'static str, pattern: &'static str, handler: Handler) -> Route {
+        assert!(token(method), "método inválido");
+        assert!(
+            pattern.starts_with('/') && !pattern.contains('?') && !pattern.contains('#'),
+            "use um caminho absoluto sem query ou fragmento"
+        );
+        let mut parts = Vec::new();
+        let mut names = Vec::new();
+        let mut tail = false;
+        for raw in pattern[1..].split('/') {
+            assert!(!tail, "o curinga deve encerrar o padrão");
+            if raw.starts_with(':') || raw.starts_with('*') {
+                let name = &raw[1..];
+                assert!(
+                    !name.is_empty()
+                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+                    "parâmetro inválido"
+                );
+                assert!(!names.contains(&name), "parâmetro repetido");
+                names.push(name);
+                tail = raw.starts_with('*');
+                parts.push(if tail {
+                    Part::Splat(name)
+                } else {
+                    Part::Capture(name)
+                });
+            } else {
+                parts.push(Part::Literal(raw));
+            }
+        }
+        Route {
+            method,
+            parts,
+            handler,
+        }
+    }
+
+    fn capture(&self, segments: &[String]) -> Option<Pairs> {
+        let mut values = Vec::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            let segment = segments.get(i)?;
+            match part {
+                Part::Literal(literal) => {
+                    if segment.as_str() != *literal {
+                        return None;
+                    }
+                }
+                Part::Capture(name) => {
+                    if segment.is_empty() {
+                        return None;
+                    }
+                    values.push(((*name).to_owned(), segment.clone()));
+                }
+                Part::Splat(name) => {
+                    values.push(((*name).to_owned(), segments[i..].join("/")));
+                    return Some(values);
+                }
+            }
+        }
+        if self.parts.len() == segments.len() {
+            Some(values)
+        } else {
+            None
+        }
+    }
+}
+
+pub struct App {
+    routes: Vec<Route>,
+    before: Vec<Before>,
+    after: Vec<After>,
+    missing: Handler,
+}
+
+impl Default for App {
+    fn default() -> App {
+        App::new()
+    }
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            routes: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            missing: |_| Response::error(404),
+        }
+    }
+
+    pub fn route(&mut self, method: &'static str, path: &'static str, f: Handler) {
+        self.routes.push(Route::new(method, path, f));
+    }
+    pub fn get(&mut self, path: &'static str, f: Handler) {
+        self.route("GET", path, f);
+    }
+    pub fn post(&mut self, path: &'static str, f: Handler) {
+        self.route("POST", path, f);
+    }
+    pub fn put(&mut self, path: &'static str, f: Handler) {
+        self.route("PUT", path, f);
+    }
+    pub fn patch(&mut self, path: &'static str, f: Handler) {
+        self.route("PATCH", path, f);
+    }
+    pub fn delete(&mut self, path: &'static str, f: Handler) {
+        self.route("DELETE", path, f);
+    }
+    pub fn head(&mut self, path: &'static str, f: Handler) {
+        self.route("HEAD", path, f);
+    }
+    pub fn options(&mut self, path: &'static str, f: Handler) {
+        self.route("OPTIONS", path, f);
+    }
+    pub fn before(&mut self, f: Before) {
+        self.before.push(f);
+    }
+    pub fn after(&mut self, f: After) {
+        self.after.push(f);
+    }
+    pub fn not_found(&mut self, f: Handler) {
+        self.missing = f;
+    }
+
+    // Útil em testes. A supressão do corpo de HEAD acontece no transporte.
+    pub fn handle(&self, method: &str, target: &str) -> Response {
+        match Request::new(method, target) {
+            Ok(req) => self.dispatch(req),
+            Err(code) => Response::error(code),
+        }
+    }
+
+    fn finish(&self, req: &Request, mut res: Response) -> Response {
+        for hook in &self.after {
+            hook(req, &mut res);
+        }
+        res
+    }
+
+    pub fn dispatch(&self, mut req: Request) -> Response {
+        let mut allowed = Vec::new();
+        let mut selected = None;
+        // HEAD explícito tem prioridade. O primeiro GET compatível é a reserva.
+        for route in &self.routes {
+            if let Some(params) = route.capture(&req.segments) {
+                if route.method == req.method() {
+                    selected = Some(route.handler);
+                    req.params = params;
+                    break;
+                }
+                if !allowed.contains(&route.method) {
+                    allowed.push(route.method);
+                }
+                if route.method == "GET" {
+                    if !allowed.contains(&"HEAD") {
+                        allowed.push("HEAD");
+                    }
+                    if req.method() == "HEAD" && selected.is_none() {
+                        selected = Some(route.handler);
+                        req.params = params;
+                    }
+                }
+            }
+        }
+        for hook in &self.before {
+            if let Some(res) = hook(&req) {
+                return self.finish(&req, res);
+            }
+        }
+        let result = if let Some(handler) = selected {
+            handler(&req)
+        } else if allowed.is_empty() {
+            (self.missing)(&req).with_status(404)
+        } else {
+            if !allowed.contains(&"OPTIONS") {
+                allowed.push("OPTIONS");
+            }
+            let mut res = if req.method() == "OPTIONS" {
+                text("").with_status(204)
+            } else {
+                Response::error(405)
+            };
+            res.set_header("Allow", &allowed.join(", "));
+            res
+        };
+        self.finish(&req, result)
+    }
+}

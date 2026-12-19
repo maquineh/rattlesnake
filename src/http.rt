@@ -1,0 +1,181 @@
+// Servidor local, uma requisição por conexão. Não reutiliza bytes seguintes.
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+use crate::policy;
+use crate::request::token;
+use crate::{App, Request, Response};
+
+const HEAD_LIMIT: usize = 16384;
+const FIELD_LIMIT: usize = 100;
+
+fn content_length(value: &str) -> Result<usize, u16> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(400);
+    }
+    let mut n = 0;
+    for b in value.bytes() {
+        n = policy::append_digit(n, b - b'0').ok_or(413u16)?;
+    }
+    Ok(n)
+}
+
+pub(crate) fn parse_head(data: &[u8]) -> Result<(Request, usize), u16> {
+    let block = std::str::from_utf8(data).map_err(|_| 400u16)?;
+    let mut lines = block.split("\r\n");
+    let mut start = lines.next().ok_or(400u16)?.split(' ');
+    let method = start.next().ok_or(400u16)?;
+    let target = start.next().ok_or(400u16)?;
+    let version = start.next().ok_or(400u16)?;
+    if start.next().is_some() || !version.starts_with("HTTP/") {
+        return Err(400);
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(505);
+    }
+    let mut req = Request::new(method, target)?;
+    let mut host = false;
+    let mut length = None;
+    let mut transfer = false;
+    let mut expect = false;
+    for line in lines {
+        if req.headers.len() >= FIELD_LIMIT {
+            return Err(431);
+        }
+        let (key, raw) = line.split_once(':').ok_or(400u16)?;
+        if !token(key) || !raw.bytes().all(|b| b == b'\t' || policy::field_byte(b)) {
+            return Err(400);
+        }
+        let value = raw.trim_matches([' ', '\t']);
+        if key.eq_ignore_ascii_case("host") {
+            if host || value.is_empty() || value.bytes().any(|b| b <= 32 || b == b',') {
+                return Err(400);
+            }
+            host = true;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(400);
+            }
+            length = Some(content_length(value)?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            transfer = true;
+        } else if key.eq_ignore_ascii_case("expect") {
+            expect = true;
+        }
+        req.headers.push((key.to_owned(), value.to_owned()));
+    }
+    if (version == "HTTP/1.1" && !host) || (transfer && length.is_some()) {
+        return Err(400);
+    }
+    if transfer {
+        return Err(501);
+    }
+    if expect {
+        return Err(417);
+    }
+    Ok((req, length.unwrap_or(0)))
+}
+
+fn read_some(stream: &mut TcpStream, buf: &mut [u8], started: &Instant) -> Result<usize, u16> {
+    loop {
+        let left = Duration::from_secs(5).saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(408);
+        }
+        stream.set_read_timeout(Some(left)).map_err(|_| 500u16)?;
+        match stream.read(buf) {
+            Ok(0) => return Err(400),
+            Ok(n) => return Ok(n),
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted => continue,
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => return Err(408),
+                _ => return Err(400),
+            },
+        }
+    }
+}
+
+fn receive(stream: &mut TcpStream, head_only: &mut bool) -> Result<Request, u16> {
+    let started = Instant::now();
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut cursor = 0;
+    let end = loop {
+        let n = read_some(stream, &mut buffer, &started)?;
+        bytes.extend_from_slice(&buffer[..n]);
+        *head_only = bytes.starts_with(b"HEAD ");
+        while cursor + 4 <= bytes.len() && &bytes[cursor..cursor + 4] != b"\r\n\r\n" {
+            cursor += 1;
+        }
+        if cursor + 4 > HEAD_LIMIT {
+            return Err(431);
+        }
+        if cursor + 4 <= bytes.len() {
+            break cursor + 4;
+        }
+    };
+    let (mut req, size) = parse_head(&bytes[..end - 4])?;
+    let copied = size.min(bytes.len() - end);
+    req.data.extend_from_slice(&bytes[end..end + copied]);
+    while req.data.len() < size {
+        let want = (size - req.data.len()).min(buffer.len());
+        let n = read_some(stream, &mut buffer[..want], &started)?;
+        req.data.extend_from_slice(&buffer[..n]);
+    }
+    Ok(req)
+}
+
+impl App {
+    fn serve_one(&self, mut stream: TcpStream) -> io::Result<()> {
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut head_only = false;
+        let received = receive(&mut stream, &mut head_only);
+        let rejected = received.is_err();
+        let res = match received {
+            Ok(req) => self.dispatch(req),
+            Err(code) => Response::error(code),
+        };
+        stream.write_all(res.head().as_bytes())?;
+        if policy::send_payload(head_only, res.status()) {
+            stream.write_all(res.body().as_bytes())?;
+        }
+        stream.flush()?;
+        stream.shutdown(Shutdown::Write)?;
+        if rejected {
+            // Evita que bytes já enfileirados provoquem RST e apaguem a resposta.
+            // Nunca aguarda um corpo prometido pelo cliente após rejeitar a mensagem.
+            stream.set_nonblocking(true)?;
+            let mut discard = [0u8; 4096];
+            for _ in 0..16 {
+                match stream.read(&mut discard) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A porta zero deixa o sistema operacional escolher uma porta livre.
+    pub fn run(&self, port: u16) -> io::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        println!("http://{}", listener.local_addr()?);
+        io::stdout().flush()?;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Uma desconexão do cliente não encerra o servidor.
+                    if let Err(error) = self.serve_one(stream) {
+                        eprintln!("Erro na conexão: {}", error);
+                    }
+                }
+                Err(e) => {
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+}

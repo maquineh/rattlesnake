@@ -1,0 +1,135 @@
+// O roteador opera sobre segmentos decodificados, preservando barras finais.
+// O sinal de mais só representa espaço na query.
+use crate::policy;
+
+pub(crate) type Pairs = Vec<(String, String)>;
+
+pub(crate) fn token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_|~".contains(&b) || b == 96)
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode(raw: &str, query: bool) -> Option<String> {
+    let mut data = Vec::new();
+    let mut it = raw.bytes();
+    while let Some(b) = it.next() {
+        let c = match b {
+            b'%' => hex(it.next()?)? * 16 + hex(it.next()?)?,
+            b'+' if query => b' ',
+            _ => b,
+        };
+        if c < 32 || c == 127 || (!query && (c == b'/' || c == b'\\')) {
+            return None;
+        }
+        data.push(c);
+    }
+    String::from_utf8(data).ok()
+}
+
+fn first<'a>(values: &'a Pairs, name: &str) -> Option<&'a str> {
+    for (key, value) in values {
+        if key == name {
+            return Some(value.as_str());
+        }
+    }
+    None
+}
+
+pub(crate) fn find_header<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a str> {
+    for (key, value) in pairs {
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value.as_str());
+        }
+    }
+    None
+}
+
+pub struct Request {
+    method: String,
+    path: String,
+    pub(crate) segments: Vec<String>,
+    pub(crate) params: Pairs,
+    query: Pairs,
+    pub(crate) headers: Pairs,
+    pub(crate) data: Vec<u8>,
+}
+
+impl Request {
+    // Recebe o alvo em formato origin-form. O corpo é lido só após validar o alvo.
+    pub fn new(method: &str, target: &str) -> Result<Request, u16> {
+        if !token(method)
+            || !target.starts_with('/')
+            || target.contains('#')
+            || target.bytes().any(|b| b <= 32 || b == 127)
+        {
+            return Err(400);
+        }
+        if target.len() > 8192 {
+            return Err(414);
+        }
+        let (path, search) = target.split_once('?').unwrap_or((target, ""));
+        let mut segments = Vec::new();
+        for raw in path[1..].split('/') {
+            segments.push(decode(raw, false).ok_or(400u16)?);
+        }
+        let mut query = Vec::new();
+        for field in search.split('&') {
+            if !field.is_empty() {
+                let (key, value) = field.split_once('=').unwrap_or((field, ""));
+                query.push((
+                    decode(key, true).ok_or(400u16)?,
+                    decode(value, true).ok_or(400u16)?,
+                ));
+            }
+        }
+        Ok(Request {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            segments,
+            params: Vec::new(),
+            query,
+            headers: Vec::new(),
+            data: Vec::new(),
+        })
+    }
+
+    pub fn method(&self) -> &str {
+        self.method.as_str()
+    }
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+    pub fn param(&self, key: &str) -> Option<&str> {
+        first(&self.params, key)
+    }
+    pub fn query(&self, key: &str) -> Option<&str> {
+        first(&self.query, key)
+    }
+    pub fn header(&self, key: &str) -> Option<&str> {
+        find_header(&self.headers, key)
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+    pub fn body(&self) -> Option<&str> {
+        std::str::from_utf8(&self.data).ok()
+    }
+
+    pub fn with_body(mut self, data: Vec<u8>) -> Result<Request, u16> {
+        if data.len() > policy::MAX_BODY {
+            return Err(413);
+        }
+        self.data = data;
+        Ok(self)
+    }
+}

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Testes HTTP do exemplo. Uso: python3 tests/http.py CAMINHO_DO_BINARIO"""
+
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+
+
+def startup_port(stream):
+    deadline = time.monotonic() + 8
+    data = b""
+    while b"\n" not in data:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0 or not select.select([stream], [], [], timeout)[0]:
+            raise TimeoutError("O servidor não anunciou a porta em 8 segundos")
+        block = os.read(stream.fileno(), 1024)
+        if not block or len(data) > 1024:
+            raise RuntimeError(f"Endereço ausente ou inválido: {data!r}")
+        data += block
+    line = data.splitlines()[0]
+    match = re.fullmatch(rb"http://127\.0\.0\.1:(\d{1,5})", line)
+    if not match or not 0 < int(match[1]) <= 65535:
+        raise RuntimeError(f"Endereço inesperado: {line!r}")
+    return int(match[1])
+
+
+def exercise(port):
+    cases = 0
+
+    def check(route, expected, headers="", body=b"", fragmented=False):
+        nonlocal cases
+        head = f"{route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            frame = head.encode("ascii")
+            if fragmented:
+                for part in (frame[:-2], frame[-2:-1], frame[-1:] + body[:1], body[1:]):
+                    conn.sendall(part)
+                    time.sleep(0.015)
+            else:
+                conn.sendall(frame + body)
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as wire:
+                raw = wire.read()
+
+        block, sep, payload = raw.partition(b"\r\n\r\n")
+        lines = block.decode("latin-1").split("\r\n")
+        status = re.match(r"HTTP/1\.[01] (\d{3})\b", lines[0])
+        if not sep or not status or int(status[1]) not in expected:
+            raise AssertionError(f"{route} esperava {expected}, recebeu {raw[:160]!r}")
+        fields = {}
+        for line in lines[1:]:
+            key, value = line.split(":", 1)
+            fields[key.lower()] = value.strip()
+        if route.startswith("HEAD ") or status[1] == "204":
+            assert not payload, f"{route} retornou corpo indevido"
+        elif "content-length" in fields:
+            assert int(fields["content-length"]) == len(payload), route
+        cases += 1
+        return fields, payload
+
+    _, home = check("GET /", [200])
+    assert home == b"Rattlesnake"
+    fields, payload = check("GET /busca?q=aspas%22+e+%26&q=2", [200])
+    assert json.loads(payload) == {"q": 'aspas" e &'}
+    assert fields["x-framework"] == "Rattlesnake"
+    _, payload = check("GET /docs/manual/um%20item", [200])
+    assert payload == b"manual/um item"
+    _, payload = check("HEAD /sem-rota", [404])
+    check("HEAD /ola/%00", [400])
+    check("GET /ola/%2f", [400])
+    headers, greeting = check("GET /ola/Jo%C3%A3o?x=1", [200])
+    assert greeting.decode() == "Olá, João!"
+    head, _ = check("HEAD /ola/Jo%C3%A3o?x=1", [200])
+    assert head["content-length"] == headers["content-length"] == str(len(greeting))
+    health, payload = check("GET /health", [200])
+    assert health["content-type"].split(";")[0] == "application/json"
+    assert json.loads(payload) == {"ok": True}
+    data = "ação\r\n🐍".encode()
+    _, echoed = check("POST /echo", [200], f"Content-Length: {len(data)}\r\n", data)
+    assert echoed == data
+    _, echoed = check("POST /echo", [200], f"Content-Length: {len(data)}\r\n", data, True)
+    assert echoed == data
+    large = b"x" * 1048576
+    _, echoed = check("POST /echo", [200], f"Content-Length: {len(large)}\r\n", large)
+    assert echoed == large
+    check("POST /echo", [415], "Content-Length: 1\r\n", b"\xff")
+    check("POST /echo", [400], "Content-Length: 10\r\n", b"short")
+    check("POST /echo", [417], "Expect: 100-continue\r\n")
+    check("POST /echo", [400], "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n")
+    check("GET /", [431], "X-Long: " + "a" * 16384 + "\r\n")
+    check("GET /", [431], "X-Test: a\r\n" * 100)
+    wrong, _ = check("GET /echo", [405])
+    assert {m.strip() for m in wrong["allow"].split(",")} in ({"POST"}, {"POST", "OPTIONS"})
+    options, _ = check("OPTIONS /ola/Ana", [204])
+    assert {m.strip() for m in options["allow"].split(",")} == {"GET", "HEAD", "OPTIONS"}
+    check("GET /inexistente", [404])
+    check("GET /ola/%GG", [400])
+    check("POST /echo", [400], "Content-Length: 0\r\nContent-Length: 0\r\n")
+    check("POST /echo", [413], "Content-Length: 1048577\r\n")
+    check("POST /echo", [400, 501], "Transfer-Encoding: chunked\r\n", b"0\r\n\r\n")
+    check("GET /health", [200])
+    print(f"OK • {cases} requisições HTTP passaram")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not __debug__:
+        sys.exit("Use python3 tests/http.py CAMINHO_DO_BINARIO sem a opção -O")
+    with subprocess.Popen([os.path.abspath(sys.argv[1]), "0"], stdout=subprocess.PIPE) as proc:
+        try:
+            exercise(startup_port(proc.stdout))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()

@@ -1,0 +1,249 @@
+use crate::http::parse_head;
+use crate::{App, Request, Response, html, json, json_string, policy, text};
+
+fn name(req: &Request) -> Response {
+    text(req.param("name").unwrap_or("-"))
+}
+
+fn query(req: &Request) -> Response {
+    text(req.query("q").unwrap_or("missing"))
+}
+
+#[test]
+fn first_route_wins() {
+    let mut app = App::new();
+    app.get("/users/me", |_| text("perfil"));
+    app.get("/users/:name", name);
+    app.get("/users/:name", |_| text("outra"));
+    assert_eq!(app.handle("GET", "/users/me").body(), "perfil");
+    assert_eq!(app.handle("GET", "/users/Maria").body(), "Maria");
+    let mut reverse = App::new();
+    reverse.get("/users/:name", name);
+    reverse.get("/users/me", |_| text("perfil"));
+    assert_eq!(reverse.handle("GET", "/users/me").body(), "me");
+}
+
+#[test]
+fn slashes_are_significant() {
+    let mut app = App::new();
+    app.get("/", |_| text("raiz"));
+    app.get("/x/:name", name);
+    assert_eq!(app.handle("GET", "/").body(), "raiz");
+    for path in ["//", "/x/", "/x/ana/", "/x/ana/b", "/x//ana"] {
+        assert_eq!(app.handle("GET", path).status(), 404);
+    }
+}
+
+#[test]
+fn captures_and_query_are_separate() {
+    let mut app = App::new();
+    app.get("/:city/:name", |req| {
+        text(format!(
+            "{} {} {}",
+            req.param("city").unwrap(),
+            req.param("name").unwrap(),
+            req.query("name").unwrap()
+        ))
+    });
+    let r = app.handle("GET", "/Manaus/A+B?name=Jo%C3%A3o+da+Silva");
+    assert_eq!(r.body(), "Manaus A+B João da Silva");
+}
+
+#[test]
+fn query_decodes_once_and_uses_first_value() {
+    let mut app = App::new();
+    app.get("/", query);
+    assert_eq!(app.handle("GET", "/?q=1%262%3D3%2B4&q=5").body(), "1&2=3+4");
+    assert_eq!(app.handle("GET", "/?%71=%252F").body(), "%2F");
+    assert_eq!(app.handle("GET", "/?q").body(), "");
+    assert_eq!(app.handle("GET", "/").body(), "missing");
+}
+
+#[test]
+fn malformed_targets_are_rejected() {
+    let app = App::new();
+    for target in [
+        "", "abc", "/a b", "/#x", "/%00", "/%2F", "/%5c", "/%", "/%A", "/%FF", "/?a=%xz",
+    ] {
+        assert_eq!(app.handle("GET", target).status(), 400);
+    }
+    let long = format!("/{}", "x".repeat(8192));
+    assert_eq!(app.handle("GET", &long).status(), 414);
+}
+
+#[test]
+fn terminal_splat() {
+    let mut app = App::new();
+    app.get("/assets/*name", name);
+    assert_eq!(app.handle("GET", "/assets/a/b%20c/").body(), "a/b c/");
+    assert_eq!(app.handle("GET", "/assets/").body(), "");
+    assert_eq!(app.handle("GET", "/assets").status(), 404);
+}
+
+#[test]
+#[should_panic]
+fn duplicate_capture_is_invalid() {
+    App::new().get("/:name/:name", name);
+}
+
+#[test]
+#[should_panic]
+fn nonterminal_splat_is_invalid() {
+    App::new().get("/*name/test", name);
+}
+
+#[test]
+fn verbs_and_allow() {
+    let mut app = App::new();
+    app.put("/x", |_| text("put"));
+    app.patch("/x", |_| text("patch"));
+    app.post("/x", |_| text("post").with_status(201));
+    app.delete("/x", |_| text("ignored").with_status(204));
+    assert_eq!(app.handle("PUT", "/x").body(), "put");
+    assert_eq!(app.handle("PATCH", "/x").body(), "patch");
+    assert_eq!(app.handle("POST", "/x").status(), 201);
+    assert_eq!(app.handle("DELETE", "/x").body(), "");
+    let denied = app.handle("GET", "/x");
+    assert_eq!(denied.status(), 405);
+    assert_eq!(
+        denied.header("ALLOW"),
+        Some("PUT, PATCH, POST, DELETE, OPTIONS")
+    );
+    assert_eq!(app.handle("OPTIONS", "/x").status(), 204);
+    assert_eq!(app.handle("OPTIONS", "/").status(), 404);
+}
+
+#[test]
+fn explicit_head_and_options_override_defaults() {
+    let mut app = App::new();
+    app.get("/x", |_| text("body"));
+    assert_eq!(app.handle("HEAD", "/x").body(), "body");
+    assert_eq!(
+        app.handle("OPTIONS", "/x").header("allow"),
+        Some("GET, HEAD, OPTIONS")
+    );
+    app.head("/x", |_| text("").with_status(202));
+    app.options("/x", |_| text("options"));
+    assert_eq!(app.handle("HEAD", "/x").status(), 202);
+    assert_eq!(app.handle("OPTIONS", "/x").body(), "options");
+}
+
+#[test]
+fn filters_can_stop_a_route_and_still_finalize() {
+    let mut app = App::new();
+    app.before(|req| {
+        if req.param("name") == Some("hidden") {
+            Some(text("blocked").with_status(403))
+        } else {
+            None
+        }
+    });
+    app.after(|_, res| {
+        res.set_header("X-Result", "done");
+    });
+    app.get("/test/:name", name);
+    app.not_found(|_| json(r#"{"missing":true}"#));
+    let denied = app.handle("GET", "/test/hidden");
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.header("x-result"), Some("done"));
+    let allowed = app.handle("GET", "/test/ok");
+    assert_eq!(allowed.body(), "ok");
+    let missing = app.handle("GET", "/other");
+    assert_eq!(missing.status(), 404);
+    assert_eq!(missing.header("X-Result"), Some("done"));
+    assert_eq!(missing.content_type(), "application/json");
+}
+
+#[test]
+fn response_fields() {
+    let mut res = html("<p>Olá</p>");
+    assert_eq!(res.content_type(), "text/html; charset=utf-8");
+    assert!(res.set_header("X-One", "v1"));
+    assert!(res.set_header("x-one", "v2"));
+    assert_eq!(res.header("X-ONE"), Some("v2"));
+    assert!(!res.set_header("X-One", "x\r\nInjected: 1"));
+    assert!(!res.set_header("X One", "x"));
+    assert!(!res.set_header("cOnTeNt-LeNgTh", "1"));
+    assert!(!res.set_header("Transfer-Encoding", "chunked"));
+    assert_eq!(res.with_status(700).status(), 500);
+}
+
+#[test]
+fn escape_json_values() {
+    let escaped = json_string("OlÁ\"\r\n\t\\\u{1}");
+    assert_eq!(escaped, "\"OlÁ\\\"\\r\\n\\t\\\\\\u0001\"");
+}
+
+#[test]
+fn body_and_header_access() {
+    let (req, size) =
+        parse_head(b"POST /x HTTP/1.1\r\nHost: localhost\r\nx-id: 42\r\nContent-Length: 0003")
+            .unwrap();
+    assert_eq!(req.method(), "POST");
+    assert_eq!(req.path(), "/x");
+    assert_eq!(req.header("X-Id"), Some("42"));
+    assert_eq!(size, 3);
+    let req = req.with_body(vec![0, 1, 255]).unwrap();
+    assert_eq!(req.bytes().len(), 3);
+    assert!(req.body().is_none());
+}
+
+#[test]
+fn reject_malformed_requests() {
+    for raw in [
+        "POST / HTTP/1.1",
+        "GET / HTTP/1.1\r\nHost: a\r\nHost: a",
+        "GET / HTTP/1.1\r\nHost: a\r\n other: value",
+        "GET / HTTP/1.1\r\nHost: a\r\nX: a\nb",
+        "GET / HTTP/1.1\r\nHost: a\r\nBad : nope",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: -1",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +1",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked",
+    ] {
+        assert_eq!(parse_head(raw.as_bytes()).err(), Some(400u16));
+    }
+    assert!(parse_head(b"GET / HTTP/1.0").is_ok());
+    assert_eq!(parse_head(b"GET / HTTP/2.0").err(), Some(505u16));
+}
+
+#[test]
+fn policy_checks_all_codes_and_field_bytes() {
+    for code in 0u16..=65535u16 {
+        assert_eq!(policy::valid_status(code), (200..600).contains(&code));
+        assert!(!policy::send_payload(true, code));
+        assert_eq!(
+            policy::send_payload(false, code),
+            !matches!(code, 204 | 205 | 304)
+        );
+    }
+    for byte in 0u8..=255u8 {
+        assert_eq!(policy::field_byte(byte), (32..127).contains(&byte));
+    }
+}
+
+#[test]
+fn decimal_limit() {
+    assert_eq!(policy::append_digit(0, 0), Some(0));
+    assert_eq!(policy::append_digit(104857, 6), Some(policy::MAX_BODY));
+    assert_eq!(policy::append_digit(104857, 7), None);
+    assert_eq!(policy::append_digit(0, 10), None);
+    assert_eq!(policy::append_digit(usize::MAX, 9), None);
+    let raw = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999";
+    assert_eq!(parse_head(raw).err(), Some(413u16));
+}
+
+#[test]
+fn status_controls_framing() {
+    assert!(text("Olá").head().contains("Content-Length: 4\r\n"));
+    for code in [204, 304] {
+        let res = text("x").with_status(code);
+        assert!(res.body().is_empty());
+        assert!(!res.head().contains("Content-Length:"));
+    }
+    assert!(
+        text("x")
+            .with_status(205)
+            .head()
+            .contains("Content-Length: 0\r\n")
+    );
+}

@@ -1,0 +1,16 @@
+[package]
+name = "rattlesnake"
+repository = "https://github.com/maquineh/rattlesnake"
+description = "Microframework HTTP experimental em Rattle, inspirado no Sinatra"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+build = "compat/build.rs"
+publish = false
+
+[lib]
+path = "compat/lib.rs"
+
+[[bin]]
+name = "demo"
+path = "compat/main.rs"

@@ -247,3 +247,152 @@ fn status_controls_framing() {
             .contains("Content-Length: 0\r\n")
     );
 }
+
+#[test]
+fn middleware_wraps_filters_and_route_in_order() {
+    let mut app = App::new();
+    app.use_middleware(|req, next| {
+        assert!(req.local("flow").is_none());
+        req.set_local("flow", "outer");
+        let mut res = next.run(req);
+        assert_eq!(res.header("X-Stage"), Some("inner"));
+        assert_eq!(req.route_pattern(), Some("/hello/:id"));
+        res.set_header("X-Stage", "outer");
+        res
+    });
+    app.use_middleware(|req, next| {
+        assert_eq!(req.local("flow"), Some("outer"));
+        req.set_local("flow", "inner");
+        let mut res = next.run(req);
+        assert_eq!(res.header("X-Stage"), Some("after"));
+        res.set_header("X-Stage", "inner");
+        res
+    });
+    app.before(|req| {
+        assert_eq!(req.local("flow"), Some("inner"));
+        None
+    });
+    app.get("/hello/:id", |req| text(req.local("flow").unwrap()));
+    app.after(|_, res| {
+        assert_eq!(res.body(), "inner");
+        res.set_header("X-Stage", "after");
+    });
+    for path in ["/hello/1", "/hello/2"] {
+        assert_eq!(app.handle("GET", path).header("x-stage"), Some("outer"));
+    }
+}
+
+#[test]
+fn middleware_can_stop_before_routing() {
+    let mut app = App::new();
+    app.use_middleware(crate::middleware::security_headers);
+    app.use_middleware(|_, _| text("blocked").with_status(403));
+    app.before(|_| panic!("before não deveria ser chamado"));
+    app.get("/", |_| panic!("rota não deveria ser chamada"));
+    app.after(|_, _| panic!("after não deveria ser chamado"));
+    let res = app.handle("GET", "/");
+    assert_eq!(res.status(), 403);
+    assert_eq!(res.header("X-Frame-Options"), Some("DENY"));
+}
+
+#[test]
+fn scoped_filter_captures_do_not_escape() {
+    let mut app = App::new();
+    app.before_on("/:id/:slug", |req| {
+        assert_eq!(req.param("id"), Some("posts"));
+        assert_eq!(req.param("slug"), Some("olá"));
+        None
+    });
+    app.before(|req| {
+        assert_eq!(req.param("id"), Some("olá"));
+        assert!(req.param("slug").is_none());
+        None
+    });
+    app.get("/posts/:id", |req| text(req.param("id").unwrap()));
+    app.after_on("/posts/*all", |req, res| {
+        assert_eq!(req.param("all"), Some("olá"));
+        res.set_header("X-Stage", "scoped");
+    });
+    app.after(|req, res| {
+        assert!(req.param("all").is_none());
+        assert_eq!(res.header("X-Stage"), Some("scoped"));
+    });
+    assert_eq!(app.handle("GET", "/posts/ol%C3%A1").body(), "olá");
+}
+
+#[test]
+fn scoped_filters_run_on_stops_and_only_on_matching_paths() {
+    let mut app = App::new();
+    app.before_on("/admin/*rest", |req| {
+        if req.param("rest") == Some("blocked") {
+            return Some(text("restricted").with_status(403));
+        }
+        None
+    });
+    app.after_on("/admin/*rest", |req, res| {
+        res.set_header("X-Admin", req.param("rest").unwrap());
+    });
+    app.get("/admin/blocked", |_| panic!("rota bloqueada"));
+    let denied = app.handle("GET", "/admin/blocked");
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.header("X-Admin"), Some("blocked"));
+    let missing = app.handle("GET", "/admin/not-found");
+    assert_eq!(missing.status(), 404);
+    assert_eq!(missing.header("X-Admin"), Some("not-found"));
+    assert!(app.handle("GET", "/public").header("X-Admin").is_none());
+}
+
+#[test]
+fn override_is_opt_in_and_precedes_filters() {
+    let mut app = App::new();
+    app.patch("/items/:id", |req| {
+        text(format!("{} {}", req.original_method(), req.method()))
+    });
+    let build = || {
+        Request::new("POST", "/items/7")
+            .unwrap()
+            .with_header("X-HTTP-Method-Override", "PATCH")
+            .unwrap()
+    };
+    assert_eq!(app.dispatch(build()).status(), 405);
+    app.use_middleware(crate::middleware::method_override);
+    app.before_on("/items/:id", |req| {
+        assert_eq!(req.method(), "PATCH");
+        assert_eq!(req.param("id"), Some("7"));
+        None
+    });
+    assert_eq!(app.dispatch(build()).body(), "POST PATCH");
+}
+
+#[test]
+fn middleware_preserves_explicit_application_headers() {
+    let mut app = App::new();
+    app.use_middleware(crate::middleware::security_headers);
+    app.use_middleware(crate::middleware::runtime);
+    app.get("/", |_| {
+        let mut res = text("ok");
+        res.set_header("x-frame-options", "SAMEORIGIN");
+        res.set_header("X-Runtime", "0.100000");
+        res
+    });
+    let res = app.handle("GET", "/");
+    assert_eq!(res.header("X-Frame-Options"), Some("SAMEORIGIN"));
+    assert_eq!(res.header("X-Runtime"), Some("0.100000"));
+    assert_eq!(res.header("X-Content-Type-Options"), Some("nosniff"));
+}
+
+#[test]
+fn synthetic_headers_reject_line_breaks() {
+    assert!(
+        Request::new("GET", "/")
+            .unwrap()
+            .with_header("A\nB", "x")
+            .is_err()
+    );
+    assert!(
+        Request::new("GET", "/")
+            .unwrap()
+            .with_header("A", "x\r\ny")
+            .is_err()
+    );
+}

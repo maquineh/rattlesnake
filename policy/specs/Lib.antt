@@ -43,3 +43,15 @@ bounded_length p d accepted = grind_qf
 
 pub machine_bound : (p d : ℕ) → p ≤ 1048576 → d ≤ 9 → p * 10 + d < 4294967296
 machine_bound p d prefix_ok digit_ok = omega
+
+-- O parâmetro read representa GET ou HEAD. O parser fornece o resultado
+-- da comparação das tags, separado da decisão sobre o status.
+abbrev pub not_modified : Bool → ℕ → Bool → Bool
+not_modified read code hit = read && eqb code 200 && hit
+
+pub only_read_200 : (read : Bool) (code : ℕ) (hit : Bool) →
+    not_modified read code hit ≡ true → (read ≡ true) × (code ≡ 200) × (hit ≡ true)
+only_read_200 read code hit accepted = grind_qf
+
+pub matching_read : not_modified true 200 true ≡ true
+matching_read = refl

@@ -19,7 +19,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-fn decode(raw: &str, query: bool) -> Option<String> {
+pub(crate) fn decode(raw: &str, query: bool) -> Option<String> {
     let mut data = Vec::new();
     let mut it = raw.bytes();
     while let Some(b) = it.next() {
@@ -56,6 +56,10 @@ pub(crate) fn find_header<'a>(pairs: &'a Pairs, name: &str) -> Option<&'a str> {
 
 pub struct Request {
     method: String,
+    effective: Option<String>,
+    pub(crate) pattern: Option<&'static str>,
+    pub(crate) filter_params: Pairs,
+    locals: Pairs,
     path: String,
     pub(crate) segments: Vec<String>,
     pub(crate) params: Pairs,
@@ -94,6 +98,10 @@ impl Request {
         }
         Ok(Request {
             method: method.to_owned(),
+            effective: None,
+            pattern: None,
+            filter_params: Vec::new(),
+            locals: Vec::new(),
             path: path.to_owned(),
             segments,
             params: Vec::new(),
@@ -103,20 +111,61 @@ impl Request {
         })
     }
 
+    /// Método efetivo visto pelo roteador e pelos filtros.
     pub fn method(&self) -> &str {
+        self.effective.as_deref().unwrap_or(self.method.as_str())
+    }
+    pub fn original_method(&self) -> &str {
         self.method.as_str()
+    }
+    pub(crate) fn override_method(&mut self, method: &str) {
+        self.effective = Some(method.to_owned());
+    }
+    /// Padrão cadastrado, sem inserir dados da URL recebida.
+    pub fn route_pattern(&self) -> Option<&'static str> {
+        self.pattern
+    }
+    pub fn set_local(&mut self, key: &str, value: &str) {
+        for (name, current) in &mut self.locals {
+            if name == key {
+                *current = value.to_owned();
+                return;
+            }
+        }
+        self.locals.push((key.to_owned(), value.to_owned()));
+    }
+    pub fn local(&self, key: &str) -> Option<&str> {
+        first(&self.locals, key)
     }
     pub fn path(&self) -> &str {
         self.path.as_str()
     }
     pub fn param(&self, key: &str) -> Option<&str> {
-        first(&self.params, key)
+        first(&self.filter_params, key).or_else(|| first(&self.params, key))
     }
     pub fn query(&self, key: &str) -> Option<&str> {
         first(&self.query, key)
     }
     pub fn header(&self, key: &str) -> Option<&str> {
         find_header(&self.headers, key)
+    }
+    pub fn header_values(&self, key: &str) -> Vec<&str> {
+        let mut values = Vec::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case(key) {
+                values.push(value.as_str());
+            }
+        }
+        values
+    }
+    /// Para testes sem socket. Preserva repetições, assim como o parser HTTP.
+    pub fn with_header(mut self, key: &str, value: &str) -> Result<Request, u16> {
+        if !token(key) || !value.bytes().all(|b| b == b'\t' || policy::field_byte(b)) {
+            return Err(400);
+        }
+        self.headers
+            .push((key.to_owned(), value.trim_matches([' ', '\t']).to_owned()));
+        Ok(self)
     }
     pub fn bytes(&self) -> &[u8] {
         &self.data

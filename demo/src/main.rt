@@ -1,9 +1,14 @@
 #![dialect(Rust)]
 
-use rattlesnake::{App, html, json, json_string, text};
+use rattlesnake::{App, html, json, json_string, middleware, text};
 
 fn main() {
     let mut app = App::new();
+
+    app.use_middleware(middleware::logger);
+    app.use_middleware(middleware::runtime);
+    app.use_middleware(middleware::security_headers);
+    app.use_middleware(middleware::method_override);
 
     app.get("/", |_| text("Rattlesnake"));
     app.get("/ola/:nome", |req| {
@@ -16,8 +21,32 @@ fn main() {
         json(format!("{{\"q\":{}}}", json_string(termo)))
     });
     app.get("/docs/*item", |req| text(req.param("item").unwrap_or("")));
-    app.get("/sobre", |_| {
+    app.get("/sobre", |req| {
         html("<h1>Rattlesnake</h1><p>HTTP em Rattle.</p>")
+            .cache_control("public, max-age=60")
+            .etag(req, "sobre-v1")
+    });
+
+    app.before_on("/itens/:id", |req| {
+        let id = req.param("id").unwrap_or("");
+        if id.parse::<u64>().unwrap_or(0) == 0 {
+            return Some(text("Use um ID positivo").with_status(422));
+        }
+        None
+    });
+    app.after_on("/itens/:id", |_, res| {
+        res.set_header("X-Item-Filter", "yes");
+    });
+    app.get("/itens/:id", |req| {
+        text(format!("Item {}", req.param("id").unwrap_or("")))
+    });
+    // Demonstra o verbo efetivo sem apagar dados.
+    app.delete("/itens/:id", |req| {
+        text(format!(
+            "{} {}",
+            req.method(),
+            req.param("id").unwrap_or("")
+        ))
     });
 
     app.post("/echo", |req| match req.body() {

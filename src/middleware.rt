@@ -1,0 +1,106 @@
+// Cada camada recebe o restante da cadeia por valor. Uma chamada a run
+// consome Next, para que um handler não seja acionado duas vezes por engano.
+use crate::{App, Request, Response, override_method};
+use std::time::Instant;
+
+pub type Middleware = fn(&mut Request, Next<'_>) -> Response;
+
+pub struct Next<'a> {
+    app: &'a App,
+    remaining: &'a [Middleware],
+}
+
+impl<'a> Next<'a> {
+    pub(crate) fn new(app: &'a App, remaining: &'a [Middleware]) -> Next<'a> {
+        Next { app, remaining }
+    }
+
+    pub fn run(self, req: &mut Request) -> Response {
+        match self.remaining.split_first() {
+            Some((layer, rest)) => layer(req, Next::new(self.app, rest)),
+            None => self.app.route_request(req),
+        }
+    }
+}
+
+/// Aceita apenas POST com um único seletor para PUT, PATCH ou DELETE.
+pub fn method_override(req: &mut Request, next: Next<'_>) -> Response {
+    match override_method::apply(req) {
+        Ok(()) => next.run(req),
+        Err(code) => Response::error(code),
+    }
+}
+
+/// Preserva as políticas já definidas pela aplicação.
+pub fn security_headers(req: &mut Request, next: Next<'_>) -> Response {
+    let mut res = next.run(req);
+    for (name, value) in [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+    ] {
+        if res.header(name).is_none() {
+            res.set_header(name, value);
+        }
+    }
+    res
+}
+
+// Evita usar o caminho concreto ou campos livres da requisição no log.
+fn access_line(req: &Request, res: &Response, elapsed: u128) -> String {
+    let method = match req.method() {
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE" => req.method(),
+        _ => "OTHER",
+    };
+    format!(
+        "{} {} {} {}ms",
+        method,
+        req.route_pattern().unwrap_or("-"),
+        res.status(),
+        elapsed
+    )
+}
+
+/// Registro em stderr com método efetivo, padrão da rota, status e duração.
+pub fn logger(req: &mut Request, next: Next<'_>) -> Response {
+    let start = Instant::now();
+    let res = next.run(req);
+    eprintln!("{}", access_line(req, &res, start.elapsed().as_millis()));
+    res
+}
+
+/// Tempo das camadas internas em segundos, com precisão de microssegundos.
+pub fn runtime(req: &mut Request, next: Next<'_>) -> Response {
+    let start = Instant::now();
+    let mut res = next.run(req);
+    let elapsed = start.elapsed();
+    if res.header("X-Runtime").is_none() {
+        let seconds = format!("{}.{:06}", elapsed.as_secs(), elapsed.subsec_micros());
+        res.set_header("X-Runtime", &seconds);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::access_line;
+    use crate::{Request, text};
+
+    #[test]
+    fn log_uses_the_registered_pattern() {
+        let mut req = Request::new("GET", "/clientes/Maria?chave=privada")
+            .unwrap()
+            .with_header("X-Secret", "privado")
+            .unwrap();
+        req.pattern = Some("/clientes/:nome");
+        assert_eq!(
+            access_line(&req, &text("privado"), 2),
+            "GET /clientes/:nome 200 2ms"
+        );
+        let other = Request::new("CUSTOM", "/dado").unwrap();
+        assert_eq!(
+            access_line(&other, &text("").with_status(404), 3),
+            "OTHER - 404 3ms"
+        );
+    }
+}

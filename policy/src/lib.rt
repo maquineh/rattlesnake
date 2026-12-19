@@ -42,3 +42,11 @@ pub fn send_payload(head: bool, status: u16) -> bool
 {
     !head && status != 204 && status != 205 && status != 304
 }
+
+// read indica GET/HEAD. hit é o resultado da comparação fraca de If-None-Match.
+#[total]
+pub fn not_modified(read: bool, code: u16, hit: bool) -> bool
+    ensures { result ≡ specs.not_modified read code hit }
+{
+    read && code == 200 && hit
+}

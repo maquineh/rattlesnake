@@ -56,10 +56,21 @@ def exercise(port):
         for line in lines[1:]:
             key, value = line.split(":", 1)
             fields[key.lower()] = value.strip()
-        if route.startswith("HEAD ") or status[1] == "204":
+        if route.startswith("HEAD ") or status[1] in ("204", "304"):
             assert not payload, f"{route} retornou corpo indevido"
         elif "content-length" in fields:
             assert int(fields["content-length"]) == len(payload), route
+        if status[1] == "304":
+            assert "content-length" not in fields, route
+        # Erros de leitura HTTP antecedem os filtros. O conflito de métodos já
+        # ocorre dentro da aplicação e deve receber os mesmos cabeçalhos.
+        if status[1] not in ("400", "413", "417", "431", "501") or route == "POST /itens/42":
+            assert fields.get("x-content-type-options") == "nosniff", route
+            assert fields.get("referrer-policy") == "no-referrer", route
+            assert fields.get("x-frame-options") == "DENY", route
+            assert re.fullmatch(r"\d+\.\d{6}", fields["x-runtime"]), route
+        if "/itens/" not in route:
+            assert "x-item-filter" not in fields, route
         cases += 1
         return fields, payload
 
@@ -80,6 +91,34 @@ def exercise(port):
     health, payload = check("GET /health", [200])
     assert health["content-type"].split(";")[0] == "application/json"
     assert json.loads(payload) == {"ok": True}
+
+    about, page = check("GET /sobre", [200])
+    metadata, _ = check("HEAD /sobre", [200])
+    assert page and metadata["content-length"] == about["content-length"] == str(len(page))
+    match = 'If-None-Match: "sobre-v1"\r\n'
+    fresh, _ = check("GET /sobre", [304], match)
+    fresh_head, _ = check("HEAD /sobre", [304], match)
+    stale, updated = check("GET /sobre", [200], 'If-None-Match: "antiga"\r\n')
+    assert updated == page
+    for fields in (about, metadata, fresh, fresh_head, stale):
+        assert fields["etag"] == '"sobre-v1"'
+        assert fields["cache-control"] == "public, max-age=60"
+
+    found, item = check("GET /itens/42", [200])
+    assert item == b"Item 42"
+    invalid, _ = check("GET /itens/0", [422])
+    check("POST /itens/42", [405], "Content-Length: 0\r\n")
+    override = "X-HTTP-Method-Override: DELETE\r\n"
+    via_header, deleted = check("POST /itens/42", [200], override + "Content-Length: 0\r\n")
+    form = b"_method=DELETE"
+    form_headers = "Content-Type: application/x-www-form-urlencoded\r\n"
+    form_headers += f"Content-Length: {len(form)}\r\n"
+    via_form, removed = check("POST /itens/42", [200], form_headers, form)
+    assert deleted == removed == b"DELETE 42"
+    for fields in (found, invalid, via_header, via_form):
+        assert fields.get("x-item-filter") == "yes"
+    check("POST /itens/42", [400], "X-HTTP-Method-Override: PUT\r\n" + form_headers, form)
+
     data = "ação\r\n🐍".encode()
     _, echoed = check("POST /echo", [200], f"Content-Length: {len(data)}\r\n", data)
     assert echoed == data

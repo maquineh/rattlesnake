@@ -1,0 +1,147 @@
+use crate::{Request, Response, policy};
+
+// A parte opaca da ETag é delimitada por aspas. A vírgula é um byte válido.
+fn valid_tag(tag: &str) -> bool {
+    tag.bytes().all(|b| (33..127).contains(&b) && b != b'"')
+}
+
+// If-None-Match usa comparação fraca. Valide a lista inteira antes de
+// responder 304 para que um prefixo válido não oculte um campo malformado.
+fn matches_tag(field: &str, tag: &str) -> bool {
+    let mut rest = field.trim_matches([' ', '\t']);
+    if rest == "*" {
+        return true;
+    }
+
+    let mut found = false;
+    while !rest.is_empty() {
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start_matches([' ', '\t']);
+            continue;
+        }
+        let item = rest.strip_prefix("W/").unwrap_or(rest);
+        let Some(quoted) = item.strip_prefix('"') else {
+            return false;
+        };
+        let Some((candidate, tail)) = quoted.split_once('"') else {
+            return false;
+        };
+        if !valid_tag(candidate) {
+            return false;
+        }
+        found = found || candidate == tag;
+        rest = tail.trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with(',') {
+            return false;
+        }
+    }
+    found
+}
+
+impl Response {
+    /// Define uma ETag forte, fornecida sem aspas pela aplicação.
+    /// Não calcula hash. Troque a tag quando mudar a representação.
+    /// Uma tag inválida indica erro de configuração e resulta em 500.
+    pub fn etag(mut self, req: &Request, tag: &str) -> Response {
+        if !valid_tag(tag) || !self.set_header("ETag", &format!("\"{}\"", tag)) {
+            return Response::error(500);
+        }
+        let read = matches!(req.method(), "GET" | "HEAD");
+        let field = req.header_values("If-None-Match").join(",");
+        if policy::not_modified(read, self.status(), matches_tag(&field, tag)) {
+            return self.with_status(304);
+        }
+        self
+    }
+
+    /// Define Cache-Control. O chamador escolhe as diretivas da política.
+    pub fn cache_control(mut self, value: &str) -> Response {
+        if value.trim().is_empty() || !self.set_header("Cache-Control", value) {
+            return Response::error(500);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Request, text};
+
+    fn conditional(method: &str, value: &str) -> Request {
+        Request::new(method, "/doc")
+            .unwrap()
+            .with_header("If-None-Match", value)
+            .unwrap()
+    }
+
+    #[test]
+    fn strong_tag_on_fresh_response() {
+        let req = Request::new("GET", "/doc").unwrap();
+        let res = text("conteúdo")
+            .etag(&req, "v1")
+            .cache_control("private, max-age=30");
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.header("etag"), Some("\"v1\""));
+        assert_eq!(res.header("cache-control"), Some("private, max-age=30"));
+        assert_eq!(res.body(), "conteúdo");
+    }
+
+    #[test]
+    fn conditional_get_and_head_preserve_metadata() {
+        for method in ["GET", "HEAD"] {
+            for value in ["*", "\"v1\"", "W/\"v1\"", "\"a,b\", W/\"v1\", \"b\""] {
+                let req = conditional(method, value);
+                let res = text("corpo").cache_control("no-cache").etag(&req, "v1");
+                assert_eq!(res.status(), 304);
+                assert!(res.body().is_empty());
+                assert_eq!(res.header("ETag"), Some("\"v1\""));
+                assert_eq!(res.header("Cache-Control"), Some("no-cache"));
+                assert!(!res.head().contains("Content-Length:"));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_condition_fields_and_opaque_commas() {
+        let req = conditional("GET", "\"a\"")
+            .with_header("if-none-match", "W/\"b,c\"")
+            .unwrap();
+        assert_eq!(text("x").etag(&req, "a").status(), 304);
+        assert_eq!(text("x").etag(&req, "b,c").status(), 304);
+        assert_eq!(text("x").etag(&req, "b").status(), 200);
+    }
+
+    #[test]
+    fn invalid_or_unmatched_conditions_do_not_hide_the_body() {
+        for value in [
+            "\"V1\"",
+            "v1",
+            "\"v1\", bad",
+            "\"v1\"junk",
+            "*, \"v1\"",
+            "W/\"v1",
+        ] {
+            let req = conditional("GET", value);
+            assert_eq!(text("x").etag(&req, "v1").status(), 200);
+        }
+        let post = conditional("POST", "*");
+        assert_eq!(text("x").etag(&post, "v1").status(), 200);
+        let get = conditional("GET", "*");
+        assert_eq!(text("x").with_status(404).etag(&get, "v1").status(), 404);
+    }
+
+    #[test]
+    fn invalid_cache_configuration_is_rejected() {
+        let req = conditional("GET", "*");
+        for tag in ["a b", "\"tag\"", "x\r\nInjected: 1"] {
+            let res = text("x").etag(&req, tag);
+            assert_eq!(res.status(), 500);
+            assert!(res.header("ETag").is_none());
+        }
+        for value in [" ", "public\r\nInjected: 1"] {
+            let res = text("x").cache_control(value);
+            assert_eq!(res.status(), 500);
+            assert!(res.header("Cache-Control").is_none());
+        }
+    }
+}

@@ -1,5 +1,5 @@
 use crate::request::{Pairs, token};
-use crate::{Request, Response, text};
+use crate::{Middleware, Next, Request, Response, text};
 
 type Handler = fn(&Request) -> Response;
 type Before = fn(&Request) -> Option<Response>;
@@ -13,13 +13,17 @@ enum Part {
 
 struct Route {
     method: &'static str,
-    parts: Vec<Part>,
+    pattern: Pattern,
     handler: Handler,
 }
 
-impl Route {
-    fn new(method: &'static str, pattern: &'static str, handler: Handler) -> Route {
-        assert!(token(method), "método inválido");
+struct Pattern {
+    source: &'static str,
+    parts: Vec<Part>,
+}
+
+impl Pattern {
+    fn new(pattern: &'static str) -> Pattern {
         assert!(
             pattern.starts_with('/') && !pattern.contains('?') && !pattern.contains('#'),
             "use um caminho absoluto sem query ou fragmento"
@@ -48,10 +52,9 @@ impl Route {
                 parts.push(Part::Literal(raw));
             }
         }
-        Route {
-            method,
+        Pattern {
+            source: pattern,
             parts,
-            handler,
         }
     }
 
@@ -85,10 +88,26 @@ impl Route {
     }
 }
 
+// Os filtros globais e os filtros por caminho mantêm a ordem de cadastro.
+struct Filter<F> {
+    pattern: Option<Pattern>,
+    hook: F,
+}
+
+impl<F> Filter<F> {
+    fn captures(&self, req: &Request) -> Option<Pairs> {
+        match &self.pattern {
+            Some(pattern) => pattern.capture(&req.segments),
+            None => Some(Vec::new()),
+        }
+    }
+}
+
 pub struct App {
     routes: Vec<Route>,
-    before: Vec<Before>,
-    after: Vec<After>,
+    layers: Vec<Middleware>,
+    before: Vec<Filter<Before>>,
+    after: Vec<Filter<After>>,
     missing: Handler,
 }
 
@@ -102,6 +121,7 @@ impl App {
     pub fn new() -> App {
         App {
             routes: Vec::new(),
+            layers: Vec::new(),
             before: Vec::new(),
             after: Vec::new(),
             missing: |_| Response::error(404),
@@ -109,7 +129,12 @@ impl App {
     }
 
     pub fn route(&mut self, method: &'static str, path: &'static str, f: Handler) {
-        self.routes.push(Route::new(method, path, f));
+        assert!(token(method), "método inválido");
+        self.routes.push(Route {
+            method,
+            pattern: Pattern::new(path),
+            handler: f,
+        });
     }
     pub fn get(&mut self, path: &'static str, f: Handler) {
         self.route("GET", path, f);
@@ -132,11 +157,33 @@ impl App {
     pub fn options(&mut self, path: &'static str, f: Handler) {
         self.route("OPTIONS", path, f);
     }
+    /// A primeira camada registrada é a mais externa.
+    pub fn use_middleware(&mut self, layer: Middleware) {
+        self.layers.push(layer);
+    }
     pub fn before(&mut self, f: Before) {
-        self.before.push(f);
+        self.before.push(Filter {
+            pattern: None,
+            hook: f,
+        });
+    }
+    pub fn before_on(&mut self, path: &'static str, f: Before) {
+        self.before.push(Filter {
+            pattern: Some(Pattern::new(path)),
+            hook: f,
+        });
     }
     pub fn after(&mut self, f: After) {
-        self.after.push(f);
+        self.after.push(Filter {
+            pattern: None,
+            hook: f,
+        });
+    }
+    pub fn after_on(&mut self, path: &'static str, f: After) {
+        self.after.push(Filter {
+            pattern: Some(Pattern::new(path)),
+            hook: f,
+        });
     }
     pub fn not_found(&mut self, f: Handler) {
         self.missing = f;
@@ -150,21 +197,30 @@ impl App {
         }
     }
 
-    fn finish(&self, req: &Request, mut res: Response) -> Response {
-        for hook in &self.after {
-            hook(req, &mut res);
+    fn finish(&self, req: &mut Request, mut res: Response) -> Response {
+        for filter in &self.after {
+            if let Some(params) = filter.captures(req) {
+                req.filter_params = params;
+                (filter.hook)(req, &mut res);
+                req.filter_params.clear();
+            }
         }
         res
     }
 
     pub fn dispatch(&self, mut req: Request) -> Response {
+        Next::new(self, &self.layers).run(&mut req)
+    }
+
+    pub(crate) fn route_request(&self, req: &mut Request) -> Response {
         let mut allowed = Vec::new();
         let mut selected = None;
         // HEAD explícito tem prioridade. O primeiro GET compatível é a reserva.
         for route in &self.routes {
-            if let Some(params) = route.capture(&req.segments) {
+            if let Some(params) = route.pattern.capture(&req.segments) {
                 if route.method == req.method() {
                     selected = Some(route.handler);
+                    req.pattern = Some(route.pattern.source);
                     req.params = params;
                     break;
                 }
@@ -177,20 +233,26 @@ impl App {
                     }
                     if req.method() == "HEAD" && selected.is_none() {
                         selected = Some(route.handler);
+                        req.pattern = Some(route.pattern.source);
                         req.params = params;
                     }
                 }
             }
         }
-        for hook in &self.before {
-            if let Some(res) = hook(&req) {
-                return self.finish(&req, res);
+        for filter in &self.before {
+            if let Some(params) = filter.captures(req) {
+                req.filter_params = params;
+                let stopped = (filter.hook)(req);
+                req.filter_params.clear();
+                if let Some(res) = stopped {
+                    return self.finish(req, res);
+                }
             }
         }
         let result = if let Some(handler) = selected {
-            handler(&req)
+            handler(req)
         } else if allowed.is_empty() {
-            (self.missing)(&req).with_status(404)
+            (self.missing)(req).with_status(404)
         } else {
             if !allowed.contains(&"OPTIONS") {
                 allowed.push("OPTIONS");
@@ -203,6 +265,6 @@ impl App {
             res.set_header("Allow", &allowed.join(", "));
             res
         };
-        self.finish(&req, result)
+        self.finish(req, result)
     }
 }

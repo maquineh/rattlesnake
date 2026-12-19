@@ -1,0 +1,159 @@
+// A troca é opcional e ocorre antes do roteamento. Somente o método efetivo muda.
+use crate::Request;
+use crate::request::decode;
+
+const HEADER: &str = "X-HTTP-Method-Override";
+const FORM: &str = "application/x-www-form-urlencoded";
+
+fn single_header<'a>(req: &'a Request, name: &'static str) -> Result<Option<&'a str>, u16> {
+    let values = req.header_values(name);
+    if values.len() > 1 {
+        return Err(400);
+    }
+    Ok(values.first().copied())
+}
+
+fn verb(value: &str) -> Result<&'static str, u16> {
+    for allowed in ["PUT", "PATCH", "DELETE"] {
+        if value.eq_ignore_ascii_case(allowed) {
+            return Ok(allowed);
+        }
+    }
+    Err(400)
+}
+
+pub(crate) fn apply(req: &mut Request) -> Result<(), u16> {
+    if req.original_method() != "POST" || req.method() != "POST" {
+        return Ok(());
+    }
+
+    let mut selected = match single_header(req, HEADER)? {
+        Some(value) => Some(verb(value.trim_matches([' ', '\t']))?),
+        None => None,
+    };
+
+    let content_type = single_header(req, "Content-Type")?.unwrap_or("");
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    if media.eq_ignore_ascii_case(FORM) {
+        let body = req.body().ok_or(400u16)?;
+        for pair in body.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let is_method = key == "_method"
+                || (key.contains('%') && decode(key, true).ok_or(400u16)? == "_method");
+            if is_method {
+                // Não há precedência entre campos nem entre formulário e cabeçalho.
+                if selected.is_some() {
+                    return Err(400);
+                }
+                selected = Some(verb(&decode(value, true).ok_or(400u16)?)?);
+            }
+        }
+    }
+
+    if let Some(method) = selected {
+        req.override_method(method);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FORM, HEADER, apply};
+    use crate::Request;
+    use crate::http::parse_head;
+
+    fn form(body: &str) -> Request {
+        Request::new("POST", "/item/1")
+            .unwrap()
+            .with_header("Content-Type", FORM)
+            .unwrap()
+            .with_body(body.as_bytes().to_vec())
+            .unwrap()
+    }
+
+    #[test]
+    fn header_normalizes_verb_and_preserves_binary_body() {
+        let mut req = Request::new("POST", "/")
+            .unwrap()
+            .with_header("x-http-method-override", "pAtCh")
+            .unwrap()
+            .with_body(vec![255, 0])
+            .unwrap();
+        assert_eq!(apply(&mut req), Ok(()));
+        assert_eq!(req.method(), "PATCH");
+        assert_eq!(req.original_method(), "POST");
+        assert_eq!(req.bytes(), &[255u8, 0u8]);
+    }
+
+    #[test]
+    fn form_decodes_once_without_rewriting_data() {
+        let raw = "nome=Jo%C3%A3o&%5Fmethod=d%65lete&outro=1";
+        let mut req = Request::new("POST", "/?_method=put")
+            .unwrap()
+            .with_header(
+                "Content-Type",
+                "Application/X-Www-Form-Urlencoded; charset=utf-8",
+            )
+            .unwrap()
+            .with_body(raw.as_bytes().to_vec())
+            .unwrap();
+        assert_eq!(apply(&mut req), Ok(()));
+        assert_eq!(req.method(), "DELETE");
+        assert_eq!(req.original_method(), "POST");
+        assert_eq!(req.body(), Some(raw));
+        assert_eq!(req.query("_method"), Some("put"));
+        let mut put = form("_method=put");
+        assert_eq!(apply(&mut put), Ok(()));
+        assert_eq!(put.method(), "PUT");
+    }
+
+    #[test]
+    fn ignores_query_json_and_non_post_methods() {
+        let mut req = Request::new("POST", "/?_method=put")
+            .unwrap()
+            .with_header("Content-Type", "application/json")
+            .unwrap()
+            .with_body(br#"{"_method":"DELETE"}"#.to_vec())
+            .unwrap();
+        assert_eq!(apply(&mut req), Ok(()));
+        assert_eq!(req.method(), "POST");
+
+        for method in ["GET", "HEAD", "PUT", "OPTIONS"] {
+            let mut req = Request::new(method, "/")
+                .unwrap()
+                .with_header(HEADER, "DELETE")
+                .unwrap();
+            assert_eq!(apply(&mut req), Ok(()));
+            assert_eq!(req.method(), method);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_fields_before_mutating() {
+        for body in [
+            "_method",
+            "_method=",
+            "_method=GET",
+            "_method=%ZZ",
+            "_method=PUT+",
+            "_method=PUT&%5Fmethod=PUT",
+            "_method=PATCH&_method=DELETE",
+        ] {
+            let mut req = form(body);
+            assert_eq!(apply(&mut req), Err(400));
+            assert_eq!(req.method(), "POST");
+        }
+        let mut req = form("_method=PUT").with_header(HEADER, "DELETE").unwrap();
+        assert_eq!(apply(&mut req), Err(400));
+        assert_eq!(req.method(), "POST");
+    }
+
+    #[test]
+    fn rejects_duplicate_headers_and_combined_verbs() {
+        let raw = b"POST / HTTP/1.1\r\nHost: local\r\nX-HTTP-Method-Override: PUT\r\nx-http-method-override: PUT";
+        let (mut req, _) = parse_head(raw).unwrap();
+        assert_eq!(apply(&mut req), Err(400));
+        let mut req = form("").with_header(HEADER, "DELETE, PUT").unwrap();
+        assert_eq!(apply(&mut req), Err(400));
+    }
+}

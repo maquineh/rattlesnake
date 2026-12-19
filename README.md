@@ -74,6 +74,61 @@ app.after(|_, res| {
 app.not_found(|_| text("Rota inexistente"));
 ```
 
+## Middlewares e filtros da v0.2
+
+A primeira camada registrada recebe a requisição primeiro e trata a resposta por último. Os middlewares são opcionais. Este exemplo usa os quatro que acompanham a biblioteca.
+
+```rust
+use rattlesnake::{App, middleware, text};
+
+let mut app = App::new();
+app.use_middleware(middleware::logger);
+app.use_middleware(middleware::runtime);
+app.use_middleware(middleware::security_headers);
+app.use_middleware(middleware::method_override);
+app.before_on("/itens/:id", |req| {
+    if req.param("id") == Some("0") {
+        return Some(text("ID inválido").with_status(422));
+    }
+    None
+});
+app.after_on("/itens/:id", |_, res| {
+    res.set_header("X-Item-Filter", "yes");
+});
+```
+
+| Camada | Efeito |
+| --- | --- |
+| `logger` | Escreve em stderr o método efetivo, o padrão da rota, o status e o tempo. Usa `-` quando não há rota e omite os valores da URL, do corpo e dos cabeçalhos. |
+| `runtime` | Preenche `X-Runtime` em segundos, com seis casas decimais, caso a aplicação não o tenha definido. |
+| `security_headers` | Adiciona `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` e `Referrer-Policy: no-referrer` onde ainda não houver valor. |
+| `method_override` | Aceita POST com um seletor, pelo cabeçalho `X-HTTP-Method-Override` ou pelo campo `_method` em formulário URL-encoded. Permite PUT, PATCH e DELETE. Duplicidade, conflito e valor inválido geram 400. Query e JSON não escolhem o verbo. |
+
+Os filtros por caminho usam a mesma gramática das rotas. Dentro do filtro, um parâmetro do padrão local tem prioridade sobre o de mesmo nome da rota. A captura local é descartada ao sair do filtro. As regras de autorização baseadas em verbo devem examinar `req.method()` depois de `method_override`. O método de entrada permanece em `req.original_method()`.
+
+Uma camada personalizada pode guardar dados na requisição, passar o controle uma vez com `next.run(req)` e alterar a resposta. Se devolver uma resposta diretamente, apenas as camadas externas já iniciadas participam da volta. Os filtros do roteador só executam se a cadeia chegar ao roteamento.
+
+```rust
+app.use_middleware(|req, next| {
+    req.set_local("origem", "web");
+    let mut res = next.run(req);
+    res.set_header("X-Origem", req.local("origem").unwrap_or("desconhecida"));
+    res
+});
+```
+
+### Teste cache e formulário na demonstração
+
+```sh
+curl -i -H 'If-None-Match: "sobre-v1"' http://127.0.0.1:4567/sobre
+curl -i -d '_method=DELETE' http://127.0.0.1:4567/itens/42
+curl -i http://127.0.0.1:4567/itens/0
+```
+
+O primeiro exemplo retorna 304 sem corpo. O segundo devolve o texto `DELETE 42` sem excluir dados. O último produz 422 e mantém o cabeçalho do filtro de saída.
+
+A expressão `html(conteudo).cache_control("public, max-age=60").etag(req, "sobre-v1")` usa uma tag definida pela aplicação. Troque a tag quando a representação mudar. A comparação de `If-None-Match` só converte respostas 200 de GET ou HEAD em 304. Esse helper não armazena conteúdo nem implementa pré-condições de escrita.
+
 ## Testes
 
 ```sh
@@ -83,7 +138,7 @@ make lint
 
 O primeiro alvo usa Cargo e Python 3 em ambiente POSIX. Ele executa os testes unitários e inicia a demonstração em porta efêmera para os testes de rede. O segundo usa Clippy e rustfmt. Consulte [VALIDACAO.md](VALIDACAO.md) para reproduzir os testes com AnTT e o build nativo com Bazel.
 
-## Alcance da versão 0.1.0
+## Alcance da versão 0.2.0
 
 Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A compilação nativa completa deste projeto ainda está pendente.
 

@@ -2,11 +2,15 @@
 
 use snake_policy as policy;
 
+mod cache;
 mod http;
+pub mod middleware;
+mod override_method;
 mod request;
 mod response;
 mod router;
 
+pub use middleware::{Middleware, Next};
 pub use request::Request;
 pub use response::{Response, html, json, json_string, text};
 pub use router::App;

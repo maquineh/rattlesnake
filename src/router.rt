@@ -1,5 +1,5 @@
 use crate::request::{Pairs, token};
-use crate::{Middleware, Next, Request, Response, text};
+use crate::{Layer, Middleware, Next, Request, Response, text};
 
 type Handler = fn(&Request) -> Response;
 type Before = fn(&Request) -> Option<Response>;
@@ -105,7 +105,7 @@ impl<F> Filter<F> {
 
 pub struct App {
     routes: Vec<Route>,
-    layers: Vec<Middleware>,
+    layers: Vec<Box<dyn Layer>>,
     before: Vec<Filter<Before>>,
     after: Vec<Filter<After>>,
     missing: Handler,
@@ -159,7 +159,10 @@ impl App {
     }
     /// A primeira camada registrada é a mais externa.
     pub fn use_middleware(&mut self, layer: Middleware) {
-        self.layers.push(layer);
+        self.use_layer(layer);
+    }
+    pub fn use_layer<L: Layer + 'static>(&mut self, layer: L) {
+        self.layers.push(Box::new(layer));
     }
     pub fn before(&mut self, f: Before) {
         self.before.push(Filter {

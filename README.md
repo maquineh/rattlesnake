@@ -19,7 +19,7 @@ fn main() {
 
 ## Rode a demonstração
 
-A forma mais rápida de testar o projeto usa o Cargo com Rust 1.85 ou superior. Não há dependências externas de execução. Os caminhos abaixo partem da raiz deste repositório.
+A forma mais rápida de testar o projeto usa o Cargo com Rust 1.85 ou superior. O núcleo e a demonstração básica usam somente a biblioteca padrão. O módulo de autenticação é opcional e tem seu próprio manifesto. Os caminhos abaixo partem da raiz deste repositório.
 
 ```sh
 cargo run --locked --offline
@@ -74,7 +74,7 @@ app.after(|_, res| {
 app.not_found(|_| text("Rota inexistente"));
 ```
 
-## Middlewares e filtros da v0.2
+## Middlewares e filtros
 
 A primeira camada registrada recebe a requisição primeiro e trata a resposta por último. Os middlewares são opcionais. Este exemplo usa os quatro que acompanham a biblioteca.
 
@@ -129,6 +129,27 @@ O primeiro exemplo retorna 304 sem corpo. O segundo devolve o texto `DELETE 42` 
 
 A expressão `html(conteudo).cache_control("public, max-age=60").etag(req, "sobre-v1")` usa uma tag definida pela aplicação. Troque a tag quando a representação mudar. A comparação de `If-None-Match` só converte respostas 200 de GET ou HEAD em 304. Esse helper não armazena conteúdo nem implementa pré-condições de escrita.
 
+## Login OpenID Connect e autorização por JWT
+
+A versão 0.3.0 acrescenta `app.use_layer` para middlewares com estado e o módulo opcional [rattlesnake-auth](auth/README.md). O núcleo continua em Rattle. O módulo de integração usa Rust pelo adaptador Cargo, com as bibliotecas `openidconnect` e `jsonwebtoken`.
+
+```rust
+use rattlesnake_auth::{Auth, authorize, require_bearer, require_session};
+
+app.use_layer(Auth::from_env()?);
+app.before_on("/me", require_session);
+app.before_on("/api/*path", require_bearer);
+app.before_on("/api/admin", |req| {
+    authorize(req, |user| {
+        user.has_scope("reports:read") && user.has_client_role("admin")
+    })
+});
+```
+
+Abra `/auth/login` para iniciar a sessão via Authorization Code com PKCE. O exemplo usa a sessão em `/me`. Para `/api/admin`, envie um access token Bearer com a audiência da API, o escopo `reports:read` e o papel `admin` desse cliente. O filtro devolve 401 se faltar um token válido e 403 se faltar uma permissão.
+
+Veja o [exemplo executável](auth/examples/login.rs) e o [guia do Keycloak](auth/README.md) para configuração, testes isolados, limites das sessões e mapeamento de papéis.
+
 ## Testes
 
 ```sh
@@ -138,7 +159,9 @@ make lint
 
 O primeiro alvo usa Cargo e Python 3 em ambiente POSIX. Ele executa os testes unitários e inicia a demonstração em porta efêmera para os testes de rede. O segundo usa Clippy e rustfmt. Consulte [VALIDACAO.md](VALIDACAO.md) para reproduzir os testes com AnTT e o build nativo com Bazel.
 
-## Alcance da versão 0.2.0
+Para testar a autenticação separadamente, use `make auth-test` e `make auth-lint` depois de instalar os [pré-requisitos](auth/README.md#testes).
+
+## Alcance da versão 0.3.0
 
 Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A compilação nativa completa deste projeto ainda está pendente.
 

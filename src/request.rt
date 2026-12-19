@@ -146,6 +146,15 @@ impl Request {
     pub fn query(&self, key: &str) -> Option<&str> {
         first(&self.query, key)
     }
+    pub fn query_values(&self, key: &str) -> Vec<&str> {
+        let mut values = Vec::new();
+        for (name, value) in &self.query {
+            if name == key {
+                values.push(value.as_str());
+            }
+        }
+        values
+    }
     pub fn header(&self, key: &str) -> Option<&str> {
         find_header(&self.headers, key)
     }

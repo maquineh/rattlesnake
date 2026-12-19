@@ -1,17 +1,26 @@
 # Como verificar o Rattlesnake
 
-A versão 0.2.0 foi testada em Linux x86-64. A referência da linguagem é o [commit 3237c14 do Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Consulte o [guia da linguagem](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) e [as instruções de compilação](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md).
+A versão 0.3.0 foi testada em Linux x86-64. A referência da linguagem é o [commit 3237c14 do Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Consulte o [guia da linguagem](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) e [as instruções de compilação](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md).
 
 | Etapa | Resultado na preparação da versão |
 | --- | --- |
 | `make test` com Rust 1.100.1 e Python 3 | 36 testes unitários e 37 requisições HTTP em loopback passaram pelo adaptador do Cargo. |
 | `make lint` | Clippy sem avisos e formatação dos fontes compartilhados conferida. |
+| `make auth-test` | 10 testes unitários e a suíte HTTP com emissor OIDC simulado e chaves temporárias passaram. |
+| `make auth-lint` | Formatação e Clippy do módulo opcional, incluindo o exemplo de login, passaram. |
+| `make auth-keycloak` | Login, PKCE, sessão, logout local e autorização de uma conta de serviço passaram com Keycloak 26.8.3 e Java 21. |
 | `make specs` | AnTT aceitou as 5 definições e os 10 lemas da especificação matemática, sem lacunas. |
-| `make syntax` | A gramática de referência aceitou os 11 arquivos e os 123 corpos de função. Cinco controles exercitaram aceitação e rejeição. |
+| `make syntax` | A gramática de referência aceitou os 11 arquivos e os 127 corpos de função. Cinco controles exercitaram aceitação e rejeição. |
 | `make plan` com Bazel 9.3.1 | O Bazel resolveu os quatro alvos e suas dependências com `--nobuild`. |
 | `make native` | Pendente. Faltou o compilador Rattle construído pelo bootstrap completo. |
 
-Também testamos a versão otimizada. Os testes HTTP incluem ETag, filtros por caminho, override de método, cabeçalhos, requisição fragmentada, nomes acentuados, eco de 1 MiB, comprimento duplicado, corpo incompleto, limites de cabeçalho, erros de método e ausência de corpo em HEAD. Para rodá-los contra um binário específico, execute `python3 tests/http.py CAMINHO_DO_BINARIO`.
+Também testamos a versão otimizada do núcleo e da demonstração básica. Os testes HTTP incluem ETag, filtros por caminho, override de método, cabeçalhos, requisição fragmentada, nomes acentuados, eco de 1 MiB, comprimento duplicado, corpo incompleto, limites de cabeçalho, erros de método e ausência de corpo em HEAD. Para rodá-los contra um binário específico, execute `python3 tests/http.py CAMINHO_DO_BINARIO`.
+
+## Login e autorização
+
+Consulte o [guia de testes](auth/README.md#testes) para instalar as dependências e reproduzir a integração. O emissor simulado permite controlar erros de assinatura, expiração, nonce, emissor, audiência e parâmetros repetidos. O teste com o Keycloak usa um realm descartável em loopback. Exercita o formulário de login com um cliente confidencial e obtém JWTs de uma conta de serviço. Com o papel de cliente `admin`, o endpoint `/api/admin` devolveu 403 sem o escopo `reports:read` e 200 com ele.
+
+Os testes usam o adaptador Rust e um cliente HTTP de teste. Eles não cobrem TLS em um proxy, SSO entre aplicações, múltiplas réplicas ou uma implantação de produção. O módulo `auth/` tem seu próprio Cargo.lock e fica fora dos alvos nativos e das verificações AnTT.
 
 ## Especificação e sintaxe com AnTT
 

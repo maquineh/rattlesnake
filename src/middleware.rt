@@ -5,19 +5,30 @@ use std::time::Instant;
 
 pub type Middleware = fn(&mut Request, Next<'_>) -> Response;
 
+/// Camada com estado próprio, criado pela aplicação e partilhado entre chamadas.
+pub trait Layer: Send + Sync {
+    fn handle(&self, req: &mut Request, next: Next<'_>) -> Response;
+}
+
+impl Layer for Middleware {
+    fn handle(&self, req: &mut Request, next: Next<'_>) -> Response {
+        self(req, next)
+    }
+}
+
 pub struct Next<'a> {
     app: &'a App,
-    remaining: &'a [Middleware],
+    remaining: &'a [Box<dyn Layer>],
 }
 
 impl<'a> Next<'a> {
-    pub(crate) fn new(app: &'a App, remaining: &'a [Middleware]) -> Next<'a> {
+    pub(crate) fn new(app: &'a App, remaining: &'a [Box<dyn Layer>]) -> Next<'a> {
         Next { app, remaining }
     }
 
     pub fn run(self, req: &mut Request) -> Response {
         match self.remaining.split_first() {
-            Some((layer, rest)) => layer(req, Next::new(self.app, rest)),
+            Some((layer, rest)) => layer.handle(req, Next::new(self.app, rest)),
             None => self.app.route_request(req),
         }
     }

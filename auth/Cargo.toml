@@ -1,0 +1,14 @@
+[package]
+name = "rattlesnake-auth"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Middleware de login OIDC e autorização JWT para o adaptador Cargo do Rattlesnake"
+
+[dependencies]
+rattlesnake = { path = ".." }
+openidconnect = { version = "4.1.0", features = ["reqwest-blocking", "timing-resistant-secret-traits"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

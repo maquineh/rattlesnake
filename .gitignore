@@ -2,3 +2,5 @@
 /bazel-*
 __pycache__/
 /.venv/
+/auth/target/
+.env

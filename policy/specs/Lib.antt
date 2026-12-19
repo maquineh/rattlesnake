@@ -1,0 +1,45 @@
+-- Especificação matemática das decisões de enquadramento HTTP.
+-- Estes lemas podem ser conferidos isoladamente, antes do bootstrap do Rattle.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub valid_status : ℕ → Bool
+valid_status n = leb 200 n && ltb n 600
+
+abbrev pub field_byte : ℕ → Bool
+field_byte n = leb 32 n && ltb n 127
+
+abbrev pub payload : Bool → ℕ → Bool
+payload head code = not head && not (eqb code 204) && not (eqb code 205) && not (eqb code 304)
+
+abbrev pub digit_fits : ℕ → ℕ → Bool
+digit_fits prefix digit = leb digit 9 && leb (prefix * 10 + digit) 1048576
+
+pub final_status : (n : ℕ) → valid_status n ≡ true → (200 ≤ n) × (n < 600)
+final_status n ok = grind_qf
+
+pub no_control : (n : ℕ) → field_byte n ≡ true → (32 ≤ n) × (n < 127)
+no_control n ok = grind_qf
+
+pub never_head : (n : ℕ) → payload true n ≡ false
+never_head n = refl
+
+pub never_204 : (head : Bool) → payload head 204 ≡ false
+never_204 false = refl
+never_204 true = refl
+
+pub never_205 : (head : Bool) → payload head 205 ≡ false
+never_205 false = refl
+never_205 true = refl
+
+pub never_304 : (head : Bool) → payload head 304 ≡ false
+never_304 false = refl
+never_304 true = refl
+
+pub bounded_length : (p d : ℕ) → digit_fits p d ≡ true → p * 10 + d ≤ 1048576
+bounded_length p d accepted = grind_qf
+
+pub machine_bound : (p d : ℕ) → p ≤ 1048576 → d ≤ 9 → p * 10 + d < 4294967296
+machine_bound p d prefix_ok digit_ok = omega

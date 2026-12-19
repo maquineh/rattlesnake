@@ -1,0 +1,4 @@
+/target/
+/bazel-*
+__pycache__/
+/.venv/

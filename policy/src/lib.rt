@@ -1,0 +1,44 @@
+// Núcleo puro em Rattle. Cada contrato é uma obrigação para o verificador.
+pub const MAX_BODY: usize = 1048576;
+
+#[total]
+pub fn valid_status(code: u16) -> bool
+    ensures { result ≡ specs.valid_status code }
+{
+    code >= 200 && code < 600
+}
+
+// Um octeto de controle não pode entrar em um valor de cabeçalho da resposta.
+#[total]
+pub fn field_byte(byte: u8) -> bool
+    ensures { result ≡ specs.field_byte byte }
+{
+    byte >= 32 && byte < 127
+}
+
+// Acumula Content-Length em decimal. Rejeita entradas inválidas antes
+// de qualquer multiplicação que possa ultrapassar o limite da plataforma.
+#[total]
+pub fn append_digit(prefix: usize, digit: u8) -> Option<usize>
+    ensures { result ≡ cond (specs.digit_fits prefix digit) (Some (prefix * 10 + digit)) None }
+    ensures { (n : ℕ) → result ≡ Some n → n ≤ 1048576 }
+    ensures { (n : ℕ) → result ≡ Some n → n ≡ prefix * 10 + digit }
+{
+    if prefix > MAX_BODY || digit > 9 {
+        return None;
+    }
+    let next = prefix * 10 + digit as usize;
+    if next > MAX_BODY { None } else { Some(next) }
+}
+
+// A seleção de um handler GET para HEAD não permite transmitir seu corpo.
+#[total]
+pub fn send_payload(head: bool, status: u16) -> bool
+    ensures { result ≡ specs.payload head status }
+    ensures { head ≡ true → result ≡ false }
+    ensures { status ≡ 204 → result ≡ false }
+    ensures { status ≡ 205 → result ≡ false }
+    ensures { status ≡ 304 → result ≡ false }
+{
+    !head && status != 204 && status != 205 && status != 304
+}

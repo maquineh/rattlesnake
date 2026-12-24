@@ -1,5 +1,7 @@
 # Como verificar o Rattlesnake
 
+[English](VALIDATION.md) · **Português (Brasil)**
+
 A versão 0.3.0 foi testada em Linux x86-64. A referência da linguagem é o [commit 3237c14 do Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Consulte o [guia da linguagem](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) e [as instruções de compilação](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md).
 
 | Etapa | Resultado na preparação da versão |
@@ -18,7 +20,7 @@ Também testamos a versão otimizada do núcleo e da demonstração básica. Os 
 
 ## Login e autorização
 
-Consulte o [guia de testes](auth/README.md#testes) para instalar as dependências e reproduzir a integração. O emissor simulado permite controlar erros de assinatura, expiração, nonce, emissor, audiência e parâmetros repetidos. O teste com o Keycloak usa um realm descartável em loopback. Exercita o formulário de login com um cliente confidencial e obtém JWTs de uma conta de serviço. Com o papel de cliente `admin`, o endpoint `/api/admin` devolveu 403 sem o escopo `reports:read` e 200 com ele.
+Consulte o [guia de testes](auth/README.pt-BR.md#testes) para instalar as dependências e reproduzir a integração. O emissor simulado permite controlar erros de assinatura, expiração, nonce, emissor, audiência e parâmetros repetidos. O teste com o Keycloak usa um realm descartável em loopback. Exercita o formulário de login com um cliente confidencial e obtém JWTs de uma conta de serviço. Com o papel de cliente `admin`, o endpoint `/api/admin` devolveu 403 sem o escopo `reports:read` e 200 com ele.
 
 Os testes usam o adaptador Rust e um cliente HTTP de teste. Eles não cobrem TLS em um proxy, SSO entre aplicações, múltiplas réplicas ou uma implantação de produção. O módulo `auth/` tem seu próprio Cargo.lock e fica fora dos alvos nativos e das verificações AnTT.
 

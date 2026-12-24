@@ -1,6 +1,12 @@
 # Rattlesnake
 
-Microframework HTTP experimental em [Rattle](https://github.com/anthropics/rattle), inspirado no [Sinatra](https://github.com/sinatra/sinatra). Cada rota combina um verbo, um caminho e uma função. O servidor local usa TCP da biblioteca padrão.
+**English** · [Português (Brasil)](README.pt-BR.md)
+
+A Sinatra-inspired HTTP microframework for [Rattle](https://github.com/anthropics/rattle). Map a method and a path to a function, then run a local server using only the standard library. Add middleware, route filters or optional OpenID Connect and JWT support as your app grows.
+
+**0.3.0 · Experimental · [MIT](LICENSE)**
+
+[Quickstart](#quickstart) · [Routing](#routing) · [Middleware](#middleware) · [Authentication](auth/README.md) · [Build and validation](VALIDATION.md)
 
 ```rust
 #![dialect(Rust)]
@@ -13,70 +19,72 @@ fn main() {
         let nome = req.param("nome").unwrap_or("mundo");
         text(format!("Olá, {}!", nome))
     });
-    app.run(4567).expect("Falha ao iniciar o servidor");
+    app.run(4567).expect("Failed to start server");
 }
 ```
 
-## Rode a demonstração
+## Quickstart
 
-A forma mais rápida de testar o projeto usa o Cargo com Rust 1.85 ou superior. O núcleo e a demonstração básica usam somente a biblioteca padrão. O módulo de autenticação é opcional e tem seu próprio manifesto. Os caminhos abaixo partem da raiz deste repositório.
+The fastest way to try the demo is with Rust 1.85+ and Cargo. The core and demo have no external dependencies. Authentication has a separate manifest.
 
 ```sh
+git clone https://github.com/maquineh/rattlesnake.git
+cd rattlesnake
 cargo run --locked --offline
 ```
 
-Em outro terminal, envie as requisições abaixo. O primeiro comando devolve `Olá, Raphael!`.
+In another terminal, try the routes below. The demo uses Portuguese names. The first request returns `Olá, Raphael!`.
 
 ```sh
 curl -i http://127.0.0.1:4567/ola/Raphael
 curl -i 'http://127.0.0.1:4567/busca?q=Rattle+HTTP'
-curl -i --data-binary 'Mensagem de teste' http://127.0.0.1:4567/echo
+curl -i --data-binary 'Test message' http://127.0.0.1:4567/echo
 curl -i -X OPTIONS http://127.0.0.1:4567/health
 ```
 
-Para escolher outra porta, use `cargo run -- 8080`. O valor `0` solicita uma porta livre ao sistema. A primeira linha impressa mostra o endereço. Encerre com Ctrl+C.
+Use `cargo run -- 8080` to change the port or pass `0` for a free port. The first line shows the listening address. Press Ctrl+C to stop the server.
 
-O código da aplicação fica em [demo/src/main.rt](demo/src/main.rt). Altere as rotas ali e reinicie o processo. O Cargo usa [um adaptador de desenvolvimento](compat/build.rs) que copia os fontes para a pasta de compilação e retira as anotações específicas do Rattle. Os corpos das funções são compartilhados. Essa execução usa a biblioteca padrão de Rust e não verifica contratos.
+Edit [demo/src/main.rt](demo/src/main.rt) and restart to try your own routes. The [Cargo adapter](compat/build.rs) copies the sources to the build directory and strips Rattle annotations. It runs the same function bodies with Rust’s standard library. Contract verification requires the [native toolchain](VALIDATION.md).
 
-## Defina uma rota
+## Routing
 
 ```rust
-app.get("/pedidos/:id", |req| {
+app.get("/orders/:id", |req| {
     let id = req.param("id").unwrap_or("");
-    let modo = req.query("modo").unwrap_or("resumo");
-    text(format!("Pedido {} em modo {}", id, modo))
+    let mode = req.query("mode").unwrap_or("summary");
+    text(format!("Order {} in {} mode", id, mode))
 });
 ```
 
-| Recurso | Comportamento |
+| Feature | Behavior |
 | --- | --- |
-| Registro | `get`, `post`, `put`, `patch`, `delete`, `head`, `options` e `route` para outros verbos. Use funções ou closures sem captura. |
-| Ordem | A primeira rota compatível vence. Registre `/usuarios/me` antes de `/usuarios/:id` se quiser priorizá-la. A barra final conta. |
-| Caminho | `:id` captura um segmento não vazio. `*resto` captura a parte final, inclusive barras internas. O cadastro rejeita nomes vazios ou repetidos e curingas fora do fim. |
-| Parâmetros | `req.param("id")` e `req.query("id")` são independentes. A primeira ocorrência da query vence. A decodificação é única e `+` vira espaço apenas na query. |
-| Dados | `method()`, `path()`, `header("X-Id")`, `bytes()` e `body()`. O caminho mantém a codificação original, sem a query. O corpo textual retorna `None` para UTF-8 inválido. |
-| Resposta | `text`, `html` e `json` aceitam texto. Use `.with_status(201)`. `json` recebe JSON já serializado. `json_string` codifica uma string com aspas e escapes. `html` não escapa valores. |
-| Protocolo | `HEAD` usa a rota explícita ou reaproveita `GET`. `OPTIONS` automático responde com `204` e `Allow`. Uma rota ausente gera `404`, um verbo incompatível gera `405` com `Allow`. |
-| Teste local | `app.handle("GET", "/ola/Ana")` despacha sem abrir socket. Para um corpo, use `Request::new(...)`, `with_body(...)` e `app.dispatch(req)`. A supressão de conteúdo em `HEAD` ocorre no transporte. |
+| Registration | Use `get`, `post`, `put`, `patch`, `delete`, `head`, `options` or `route` for other methods. Handlers can be functions or noncapturing closures. |
+| Precedence | First match wins. Register `/users/me` before `/users/:id` to give it priority. Trailing slashes matter. |
+| Patterns | `:id` captures one nonempty segment. `*rest` captures the remaining path, including slashes. Registration rejects empty or repeated names and nonterminal wildcards. |
+| Parameters | `req.param("id")` and `req.query("id")` are independent. The first query value wins. Values are decoded once. Only queries translate `+` to a space. |
+| Request | Use `method()`, `path()`, `header("X-Id")`, `bytes()` and `body()`. The path retains its encoding and excludes the query. Invalid UTF-8 yields `None` for the text body. |
+| Response | `text`, `html` and `json` take strings. Change status with `.with_status(201)`. Pass serialized JSON to `json` or quote and escape a string with `json_string`. `html` does no escaping. |
+| HTTP | `HEAD` falls back to `GET`. Automatic `OPTIONS` returns 204 with `Allow`. Missing paths return 404. Unsupported methods on existing paths return 405 with `Allow`. |
+| In-process tests | `app.handle("GET", "/ola/Ana")` skips the socket. For bodies, use `Request::new(...)`, `with_body(...)` and `app.dispatch(req)`. The transport suppresses `HEAD` bodies. |
 
-Os filtros recebem os parâmetros já resolvidos. Um filtro `before` pode encerrar o processamento com `Some(resposta)`. Os filtros `after` rodam na ordem de registro, inclusive em interrupções, 404 e 405. Erros de leitura e de formato que impedem a criação da requisição são tratados antes dos filtros.
+Filters receive resolved parameters. A `before` filter can return `Some(response)` to stop processing. After filters run in registration order, including on early returns, 404s and 405s. Read and parsing failures that prevent request creation occur before filters.
 
 ```rust
 app.before(|req| {
-    if req.path() == "/manutencao" {
-        return Some(text("Em manutenção").with_status(503));
+    if req.path() == "/maintenance" {
+        return Some(text("Under maintenance").with_status(503));
     }
     None
 });
 app.after(|_, res| {
     res.set_header("X-Framework", "Rattlesnake");
 });
-app.not_found(|_| text("Rota inexistente"));
+app.not_found(|_| text("Route not found"));
 ```
 
-## Middlewares e filtros
+## Middleware
 
-A primeira camada registrada recebe a requisição primeiro e trata a resposta por último. Os middlewares são opcionais. Este exemplo usa os quatro que acompanham a biblioteca.
+The first middleware registered sees the request first and the response last. All four built-in layers are optional.
 
 ```rust
 use rattlesnake::{App, middleware, text};
@@ -88,7 +96,7 @@ app.use_middleware(middleware::security_headers);
 app.use_middleware(middleware::method_override);
 app.before_on("/itens/:id", |req| {
     if req.param("id") == Some("0") {
-        return Some(text("ID inválido").with_status(422));
+        return Some(text("Invalid ID").with_status(422));
     }
     None
 });
@@ -97,27 +105,27 @@ app.after_on("/itens/:id", |_, res| {
 });
 ```
 
-| Camada | Efeito |
+| Layer | Behavior |
 | --- | --- |
-| `logger` | Escreve em stderr o método efetivo, o padrão da rota, o status e o tempo. Usa `-` quando não há rota e omite os valores da URL, do corpo e dos cabeçalhos. |
-| `runtime` | Preenche `X-Runtime` em segundos, com seis casas decimais, caso a aplicação não o tenha definido. |
-| `security_headers` | Adiciona `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` e `Referrer-Policy: no-referrer` onde ainda não houver valor. |
-| `method_override` | Aceita POST com um seletor, pelo cabeçalho `X-HTTP-Method-Override` ou pelo campo `_method` em formulário URL-encoded. Permite PUT, PATCH e DELETE. Duplicidade, conflito e valor inválido geram 400. Query e JSON não escolhem o verbo. |
+| `logger` | Writes the effective method, route pattern (or `-`), status and elapsed time to stderr. Omits URL values, bodies and headers. |
+| `runtime` | Sets `X-Runtime` in seconds with six decimal places unless already set. |
+| `security_headers` | Supplies missing `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` headers. |
+| `method_override` | Accepts one POST override via `X-HTTP-Method-Override` or a URL-encoded `_method` field. Allows PUT, PATCH and DELETE. Duplicate, conflicting or invalid selectors return 400. Query strings and JSON cannot override the method. |
 
-Os filtros por caminho usam a mesma gramática das rotas. Dentro do filtro, um parâmetro do padrão local tem prioridade sobre o de mesmo nome da rota. A captura local é descartada ao sair do filtro. As regras de autorização baseadas em verbo devem examinar `req.method()` depois de `method_override`. O método de entrada permanece em `req.original_method()`.
+Path filters use route syntax. A local capture shadows a route parameter of the same name only during that filter. Check `req.method()` after `method_override` for method-based authorization. Use `req.original_method()` for the incoming method.
 
-Uma camada personalizada pode guardar dados na requisição, passar o controle uma vez com `next.run(req)` e alterar a resposta. Se devolver uma resposta diretamente, apenas as camadas externas já iniciadas participam da volta. Os filtros do roteador só executam se a cadeia chegar ao roteamento.
+Custom layers can store request data, call `next.run(req)` once and modify the response. An early response passes back through outer layers already entered. Router filters run only if the chain reaches the router.
 
 ```rust
 app.use_middleware(|req, next| {
-    req.set_local("origem", "web");
+    req.set_local("source", "web");
     let mut res = next.run(req);
-    res.set_header("X-Origem", req.local("origem").unwrap_or("desconhecida"));
+    res.set_header("X-Source", req.local("source").unwrap_or("unknown"));
     res
 });
 ```
 
-### Teste cache e formulário na demonstração
+### Try conditional requests and forms
 
 ```sh
 curl -i -H 'If-None-Match: "sobre-v1"' http://127.0.0.1:4567/sobre
@@ -125,13 +133,13 @@ curl -i -d '_method=DELETE' http://127.0.0.1:4567/itens/42
 curl -i http://127.0.0.1:4567/itens/0
 ```
 
-O primeiro exemplo retorna 304 sem corpo. O segundo devolve o texto `DELETE 42` sem excluir dados. O último produz 422 e mantém o cabeçalho do filtro de saída.
+Expect a bodyless 304, then `DELETE 42` without deleting data, then a 422 with the outgoing filter header.
 
-A expressão `html(conteudo).cache_control("public, max-age=60").etag(req, "sobre-v1")` usa uma tag definida pela aplicação. Troque a tag quando a representação mudar. A comparação de `If-None-Match` só converte respostas 200 de GET ou HEAD em 304. Esse helper não armazena conteúdo nem implementa pré-condições de escrita.
+Use `html(content).cache_control("public, max-age=60").etag(req, "sobre-v1")` with an application-defined tag. Change it whenever the representation changes. The helper checks `If-None-Match` only for GET and HEAD responses with status 200 and can turn them into 304 responses. It provides neither storage nor write preconditions.
 
-## Login OpenID Connect e autorização por JWT
+## OpenID Connect and JWT authorization
 
-A versão 0.3.0 acrescenta `app.use_layer` para middlewares com estado e o módulo opcional [rattlesnake-auth](auth/README.md). O núcleo continua em Rattle. O módulo de integração usa Rust pelo adaptador Cargo, com as bibliotecas `openidconnect` e `jsonwebtoken`.
+Version 0.3.0 adds `app.use_layer` for stateful middleware. The optional [rattlesnake-auth](auth/README.md) module uses Rust, the Cargo adapter, `openidconnect` and `jsonwebtoken`. The core stays in Rattle.
 
 ```rust
 use rattlesnake_auth::{Auth, authorize, require_bearer, require_session};
@@ -146,25 +154,33 @@ app.before_on("/api/admin", |req| {
 });
 ```
 
-Abra `/auth/login` para iniciar a sessão via Authorization Code com PKCE. O exemplo usa a sessão em `/me`. Para `/api/admin`, envie um access token Bearer com a audiência da API, o escopo `reports:read` e o papel `admin` desse cliente. O filtro devolve 401 se faltar um token válido e 403 se faltar uma permissão.
+In the [login example](auth/examples/login.rs), open `/auth/login` to start Authorization Code with PKCE. Access `/me` with the resulting session. For `/api/admin`, send a Bearer access token with the API audience, `reports:read` scope and `admin` client role. A missing or invalid token returns 401. Missing permissions return 403.
 
-Veja o [exemplo executável](auth/examples/login.rs) e o [guia do Keycloak](auth/README.md) para configuração, testes isolados, limites das sessões e mapeamento de papéis.
+See the [Keycloak guide](auth/README.md) for setup, role mapping, session limits and tests.
 
-## Testes
+## Tests
 
 ```sh
 make test
 make lint
 ```
 
-O primeiro alvo usa Cargo e Python 3 em ambiente POSIX. Ele executa os testes unitários e inicia a demonstração em porta efêmera para os testes de rede. O segundo usa Clippy e rustfmt. Consulte [VALIDACAO.md](VALIDACAO.md) para reproduzir os testes com AnTT e o build nativo com Bazel.
+On POSIX, `make test` uses Cargo and Python 3 to run unit tests and start the demo on a free port for network tests. `make lint` runs Clippy and rustfmt. After installing the [auth prerequisites](auth/README.md#tests), run `make auth-test` and `make auth-lint` separately.
 
-Para testar a autenticação separadamente, use `make auth-test` e `make auth-lint` depois de instalar os [pré-requisitos](auth/README.md#testes).
+## Scope and limits
 
-## Alcance da versão 0.3.0
+Use trusted clients in a lab. Upstream [Rattle](https://github.com/anthropics/rattle) is an unaudited research preview. The full [native build](VALIDATION.md) is still pending.
 
-Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A compilação nativa completa deste projeto ainda está pendente.
+The server listens on `127.0.0.1`, handles one connection at a time and sends one response per connection. A slow client can delay others. It implements a subset of HTTP/1.0 and HTTP/1.1 with request targets starting with `/` and bodies framed by `Content-Length`.
 
-O servidor escuta em `127.0.0.1`, processa uma conexão por vez e faz uma resposta por conexão. Um cliente lento pode atrasar os demais. O protocolo implementado é um subconjunto de HTTP/1.0 e HTTP/1.1 com alvo iniciado em `/`, corpo delimitado por `Content-Length`, até 1 MiB de corpo, até 16 KiB de cabeçalhos incluindo a linha inicial, 100 campos e alvo de até 8 KiB. O prazo de leitura é de 5 segundos. Não há TLS, keep-alive, streaming, transferência chunked ou suporte a multipart. O exemplo de eco aceita texto UTF-8.
+| Limit | Maximum |
+| --- | --- |
+| Body | 1 MiB |
+| Headers including request line | 16 KiB |
+| Header fields | 100 |
+| Request target | 8 KiB |
+| Read timeout | 5 seconds |
 
-Este projeto é independente da Anthropic e do Sinatra.
+The server lacks TLS, keep-alive, streaming, chunked transfer and multipart support. The echo demo accepts UTF-8 text.
+
+Rattlesnake is independent of Anthropic and [Sinatra](https://github.com/sinatra/sinatra).

@@ -23,6 +23,8 @@ ANTT = shutil.which(os.environ.get("ANTT", str(ANTT_ROOT / "target" / "release" 
 if not ANTT:
     raise SystemExit("Compile o AnTT ou indique o executável com ANTT.")
 
+ANTT = str(Path(ANTT).resolve())
+
 PRELUDE = """from Rattle.base.specs.Text use Text
 use Rattle.syntax.specs.Grammar
 from Rattle.syntax.specs.Input use from_source

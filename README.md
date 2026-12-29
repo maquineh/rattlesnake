@@ -167,11 +167,28 @@ make lint
 
 On POSIX, `make test` uses Cargo and Python 3 to run unit tests and start the demo on a free port for network tests. `make lint` runs Clippy and rustfmt. After installing the [auth prerequisites](auth/README.md#tests), run `make auth-test` and `make auth-lint` separately.
 
+## Server settings
+
+Both `run` and `run_with_timeouts` use the default limits. Replace the call to `app.run` to customize them.
+
+```rust
+let config = rattlesnake::ServerConfig {
+    workers: 8,
+    per_minute: 300,
+    ..Default::default()
+};
+app.run_with_config(4567, config).unwrap();
+```
+
+Choose 1–128 workers and a positive connection quota (default 120 per TCP peer IP per fixed 60-second window). Local clients usually share one quota. Forwarded headers are ignored. Each accepted connection counts before parsing, including malformed requests. Excess connections receive an empty 429 with `Retry-After` in seconds. The server tracks up to 4096 addresses per window and rejects new addresses beyond that limit until reset.
+
+HTTP responses, including errors, default to `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; object-src 'none'`. Application headers take precedence individually. To allow same-origin framing, adjust both framing headers.
+
 ## Scope and limits
 
 Use trusted clients in a lab. Upstream [Rattle](https://github.com/anthropics/rattle) is an unaudited research preview. The full [native build](VALIDATION.md) is still pending.
 
-The server listens on `127.0.0.1`, handles one connection at a time and sends one response per connection. A slow client can delay others. It implements a subset of HTTP/1.0 and HTTP/1.1 with request targets starting with `/` and bodies framed by `Content-Length`.
+The server listens on `127.0.0.1`, sends one response per connection and uses four worker threads by default. When all workers are busy, further connections wait. It implements a subset of HTTP/1.0 and HTTP/1.1 with request targets starting with `/` and bodies framed by `Content-Length`.
 
 | Limit | Maximum |
 | --- | --- |
@@ -179,7 +196,10 @@ The server listens on `127.0.0.1`, handles one connection at a time and sends on
 | Headers including request line | 16 KiB |
 | Header fields | 100 |
 | Request target | 8 KiB |
-| Read timeout | 5 seconds |
+| Request read timeout | 5 seconds |
+| Response write timeout | 5 seconds |
+
+Use `app.run_with_timeouts(port, read, write)` to override these defaults. Both values must be positive `std::time::Duration` values. Each deadline covers headers and body together. Handler execution time is excluded.
 
 The server lacks TLS, keep-alive, streaming, chunked transfer and multipart support. The echo demo accepts UTF-8 text.
 

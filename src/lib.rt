@@ -10,6 +10,7 @@ mod request;
 mod response;
 mod router;
 
+pub use http::ServerConfig;
 pub use middleware::{Layer, Middleware, Next};
 pub use request::Request;
 pub use response::{Response, html, json, json_string, text};

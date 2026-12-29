@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 """Testes HTTP do exemplo. Uso: python3 tests/http.py CAMINHO_DO_BINARIO"""
 
+from contextlib import ExitStack
 import json
 import os
 import re
-import select
+import queue
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
 def startup_port(stream):
-    deadline = time.monotonic() + 8
-    data = b""
-    while b"\n" not in data:
-        timeout = deadline - time.monotonic()
-        if timeout <= 0 or not select.select([stream], [], [], timeout)[0]:
-            raise TimeoutError("O servidor não anunciou a porta em 8 segundos")
-        block = os.read(stream.fileno(), 1024)
-        if not block or len(data) > 1024:
-            raise RuntimeError(f"Endereço ausente ou inválido: {data!r}")
-        data += block
+    lines = queue.Queue()
+    threading.Thread(target=lambda: lines.put(stream.readline(1025)), daemon=True).start()
+    try:
+        data = lines.get(timeout=8)
+    except queue.Empty as exc:
+        raise TimeoutError("O servidor não anunciou a porta em 8 segundos") from exc
+    if not data.endswith(b"\n") or len(data) > 1024:
+        raise RuntimeError(f"Endereço ausente ou inválido: {data!r}")
     line = data.splitlines()[0]
     match = re.fullmatch(rb"http://127\.0\.0\.1:(\d{1,5})", line)
     if not match or not 0 < int(match[1]) <= 65535:
@@ -56,6 +56,10 @@ def exercise(port):
         for line in lines[1:]:
             key, value = line.split(":", 1)
             fields[key.lower()] = value.strip()
+        assert fields["x-content-type-options"] == "nosniff"
+        assert fields["x-frame-options"] == "DENY"
+        assert fields["referrer-policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in fields["content-security-policy"]
         if route.startswith("HEAD ") or status[1] in ("204", "304"):
             assert not payload, f"{route} retornou corpo indevido"
         elif "content-length" in fields:
@@ -143,7 +147,42 @@ def exercise(port):
     check("POST /echo", [413], "Content-Length: 1048577\r\n")
     check("POST /echo", [400, 501], "Transfer-Encoding: chunked\r\n", b"0\r\n\r\n")
     check("GET /health", [200])
-    print(f"OK • {cases} requisições HTTP passaram")
+    address = ("127.0.0.1", port)
+    with ExitStack() as stack:
+        slow = []
+        for _ in range(3):
+            conn = stack.enter_context(socket.create_connection(address, timeout=2))
+            conn.sendall(b"GET /health HTTP/1.1\r\n")
+            slow.append(conn)
+        check("GET /health", [200])
+        fourth = stack.enter_context(socket.create_connection(address, timeout=2))
+        fourth.sendall(b"GET /health HTTP/1.1\r\n")
+        pending = stack.enter_context(socket.create_connection(address, timeout=2))
+        pending.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        pending.settimeout(0.2)
+        try:
+            pending.recv(1)
+            raise AssertionError("Quinta conexão atendida antes de liberar um worker")
+        except socket.timeout:
+            pass
+        slow[0].sendall(b"Host: localhost\r\n\r\n")
+        pending.settimeout(2)
+        assert pending.makefile("rb").readline().startswith(b"HTTP/1.1 200")
+        for conn in slow[1:] + [fourth]:
+            conn.sendall(b"Host: localhost\r\n\r\n")
+        for conn in slow + [fourth]:
+            assert conn.makefile("rb").readline().startswith(b"HTTP/1.1 200")
+    cases += 5
+    while cases < 120:
+        check("GET /health", [200])
+    with socket.create_connection(address, timeout=2) as conn:
+        raw = conn.makefile("rb").read()
+        assert raw.startswith(b"HTTP/1.1 429"), raw
+        assert b"X-Content-Type-Options: nosniff" in raw
+        retry = re.search(rb"Retry-After: (\d+)", raw)
+        assert retry and 1 <= int(retry[1]) <= 60
+    cases += 1
+    print(f"OK • {cases} conexões HTTP passaram")
 
 
 if __name__ == "__main__":

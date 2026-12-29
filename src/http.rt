@@ -1,6 +1,9 @@
 // Servidor local, uma requisição por conexão. Não reutiliza bytes seguintes.
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::IpAddr;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::policy;
@@ -77,9 +80,14 @@ pub(crate) fn parse_head(data: &[u8]) -> Result<(Request, usize), u16> {
     Ok((req, length.unwrap_or(0)))
 }
 
-fn read_some(stream: &mut TcpStream, buf: &mut [u8], started: &Instant) -> Result<usize, u16> {
+fn read_some(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    started: &Instant,
+    limit: Duration,
+) -> Result<usize, u16> {
     loop {
-        let left = Duration::from_secs(5).saturating_sub(started.elapsed());
+        let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
             return Err(408);
         }
@@ -96,13 +104,13 @@ fn read_some(stream: &mut TcpStream, buf: &mut [u8], started: &Instant) -> Resul
     }
 }
 
-fn receive(stream: &mut TcpStream, head_only: &mut bool) -> Result<Request, u16> {
+fn receive(stream: &mut TcpStream, head_only: &mut bool, limit: Duration) -> Result<Request, u16> {
     let started = Instant::now();
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 4096];
     let mut cursor = 0;
     let end = loop {
-        let n = read_some(stream, &mut buffer, &started)?;
+        let n = read_some(stream, &mut buffer, &started, limit)?;
         bytes.extend_from_slice(&buffer[..n]);
         *head_only = bytes.starts_with(b"HEAD ");
         while cursor + 4 <= bytes.len() && &bytes[cursor..cursor + 4] != b"\r\n\r\n" {
@@ -120,25 +128,123 @@ fn receive(stream: &mut TcpStream, head_only: &mut bool) -> Result<Request, u16>
     req.data.extend_from_slice(&bytes[end..end + copied]);
     while req.data.len() < size {
         let want = (size - req.data.len()).min(buffer.len());
-        let n = read_some(stream, &mut buffer[..want], &started)?;
+        let n = read_some(stream, &mut buffer[..want], &started, limit)?;
         req.data.extend_from_slice(&buffer[..n]);
     }
     Ok(req)
 }
 
+fn write_part(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    started: &Instant,
+    limit: Duration,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ServerConfig {
+    pub workers: usize,
+    pub per_minute: u32,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            workers: 4,
+            per_minute: 120,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+struct Window {
+    start: Instant,
+    counts: HashMap<IpAddr, u32>,
+}
+
+impl Window {
+    fn check(&mut self, ip: IpAddr, limit: u32, now: Instant) -> Option<u64> {
+        let elapsed = now.duration_since(self.start).as_secs();
+        if elapsed >= 60 {
+            self.counts.clear();
+            self.start = now;
+        }
+        // Limita também a memória usada para contabilizar origens distintas.
+        if self.counts.len() >= 4096 && !self.counts.contains_key(&ip) {
+            return Some(60 - elapsed);
+        }
+        let count = self.counts.entry(ip).or_default();
+        if *count >= limit {
+            return Some(60 - elapsed);
+        }
+        *count += 1;
+        None
+    }
+}
+
+fn secure(res: &mut Response) {
+    for (name, value) in [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        (
+            "Content-Security-Policy",
+            "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        ),
+    ] {
+        if res.header(name).is_none() {
+            res.set_header(name, value);
+        }
+    }
+}
+
 impl App {
-    fn serve_one(&self, mut stream: TcpStream) -> io::Result<()> {
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    fn serve_one(
+        &self,
+        mut stream: TcpStream,
+        config: ServerConfig,
+        retry: Option<u64>,
+    ) -> io::Result<()> {
         let mut head_only = false;
-        let received = receive(&mut stream, &mut head_only);
-        let rejected = received.is_err();
-        let res = match received {
-            Ok(req) => self.dispatch(req),
-            Err(code) => Response::error(code),
+        let mut rejected = true;
+        let mut res = if let Some(seconds) = retry {
+            let mut response = crate::text("").with_status(429);
+            response.set_header("Retry-After", &seconds.to_string());
+            response
+        } else {
+            match receive(&mut stream, &mut head_only, config.read_timeout) {
+                Ok(req) => {
+                    rejected = false;
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(req)))
+                        .unwrap_or_else(|_| Response::error(500))
+                }
+                Err(code) => Response::error(code),
+            }
         };
-        stream.write_all(res.head().as_bytes())?;
+        secure(&mut res);
+        let write = config.write_timeout;
+        let started = Instant::now();
+        write_part(&mut stream, res.head().as_bytes(), &started, write)?;
         if policy::send_payload(head_only, res.status()) {
-            stream.write_all(res.body().as_bytes())?;
+            write_part(&mut stream, res.body().as_bytes(), &started, write)?;
         }
         stream.flush()?;
         stream.shutdown(Shutdown::Write)?;
@@ -159,23 +265,137 @@ impl App {
 
     // A porta zero deixa o sistema operacional escolher uma porta livre.
     pub fn run(&self, port: u16) -> io::Result<()> {
+        self.run_with_timeouts(port, Duration::from_secs(5), Duration::from_secs(5))
+    }
+
+    /// Prazos independentes para receber a requisição e enviar a resposta.
+    pub fn run_with_timeouts(&self, port: u16, read: Duration, write: Duration) -> io::Result<()> {
+        self.run_with_config(
+            port,
+            ServerConfig {
+                read_timeout: read,
+                write_timeout: write,
+                ..ServerConfig::default()
+            },
+        )
+    }
+
+    pub fn run_with_config(&self, port: u16, config: ServerConfig) -> io::Result<()> {
+        if config.read_timeout.is_zero()
+            || config.write_timeout.is_zero()
+            || !(1..=128).contains(&config.workers)
+            || config.per_minute == 0
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let listener = TcpListener::bind(("127.0.0.1", port))?;
-        println!("http://{}", listener.local_addr()?);
-        io::stdout().flush()?;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    // Uma desconexão do cliente não encerra o servidor.
-                    if let Err(error) = self.serve_one(stream) {
-                        eprintln!("Erro na conexão: {}", error);
+        let mut window = Window {
+            start: Instant::now(),
+            counts: HashMap::new(),
+        };
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let receiver = Mutex::new(receiver);
+        std::thread::scope(|scope| {
+            // O emissor deve ser descartado antes de aguardar as threads.
+            let sender = sender;
+            for _ in 0..config.workers {
+                std::thread::Builder::new().spawn_scoped(scope, || {
+                    loop {
+                        let job = receiver.lock().unwrap().recv();
+                        let Ok((stream, retry)) = job else { break };
+                        if let Err(error) = self.serve_one(stream, config, retry) {
+                            eprintln!("Erro na conexão: {}", error);
+                        }
                     }
-                }
-                Err(e) => {
-                    if e.kind() != ErrorKind::Interrupted {
-                        return Err(e);
+                })?;
+            }
+            println!("http://{}", listener.local_addr()?);
+            io::stdout().flush()?;
+            loop {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let retry = window.check(peer.ip(), config.per_minute, Instant::now());
+                        sender
+                            .send((stream, retry))
+                            .map_err(|_| ErrorKind::BrokenPipe)?;
                     }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
             }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_timeouts() {
+        let app = App::new();
+        let second = Duration::from_secs(1);
+        for (read, write) in [(Duration::ZERO, second), (second, Duration::ZERO)] {
+            let err = app.run_with_timeouts(0, read, write).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn body_uses_remaining_header_budget() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let limit = Duration::from_millis(10);
+        let started = Instant::now() - limit;
+        let err = write_part(&mut stream, b"body", &started, limit).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn window_is_per_ip_and_expires() {
+        let start = Instant::now();
+        let mut window = Window {
+            start,
+            counts: HashMap::new(),
+        };
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        assert_eq!(window.check(ip, 1, start), None);
+        assert_eq!(
+            window.check(ip, 1, start + Duration::from_secs(59)),
+            Some(1)
+        );
+        assert_eq!(
+            window.check(
+                IpAddr::from([127, 0, 0, 2]),
+                1,
+                start + Duration::from_secs(59)
+            ),
+            None
+        );
+        assert_eq!(window.check(ip, 1, start + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn preserves_custom_policy() {
+        let mut res = crate::text("");
+        res.set_header("referrer-policy", "same-origin");
+        secure(&mut res);
+        assert_eq!(res.header("Referrer-Policy"), Some("same-origin"));
+    }
+
+    #[test]
+    fn validates_limits() {
+        for (workers, per_minute) in [(0, 1), (129, 1), (1, 0)] {
+            let config = ServerConfig {
+                workers,
+                per_minute,
+                ..ServerConfig::default()
+            };
+            assert_eq!(
+                App::new().run_with_config(0, config).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
         }
     }
 }

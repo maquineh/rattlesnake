@@ -167,9 +167,26 @@ Para testar a autenticação separadamente, use `make auth-test` e `make auth-li
 
 Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A compilação nativa completa deste projeto ainda está pendente.
 
-O servidor escuta em `127.0.0.1`, processa uma conexão por vez e faz uma resposta por conexão. Um cliente lento pode atrasar os demais. O protocolo implementado é um subconjunto de HTTP/1.0 e HTTP/1.1 com alvo iniciado em `/`, corpo delimitado por `Content-Length`, até 1 MiB de corpo, até 16 KiB de cabeçalhos incluindo a linha inicial, 100 campos e alvo de até 8 KiB. O prazo de leitura é de 5 segundos. Não há TLS, keep-alive, streaming, transferência chunked ou suporte a multipart. O exemplo de eco aceita texto UTF-8.
+O servidor escuta em `127.0.0.1`, envia uma resposta por conexão e usa quatro threads por padrão. Quando todas estão ocupadas, as próximas conexões aguardam. O protocolo implementado é um subconjunto de HTTP/1.0 e HTTP/1.1 com alvo iniciado em `/`, corpo delimitado por `Content-Length`, até 1 MiB de corpo, até 16 KiB de cabeçalhos incluindo a linha inicial, 100 campos e alvo de até 8 KiB. Os prazos de leitura da requisição e de escrita da resposta são de 5 segundos cada. Para alterá-los, use `app.run_with_timeouts(port, leitura, escrita)` com dois valores positivos de `std::time::Duration`. Cada prazo inclui cabeçalhos e corpo. O tempo de execução da rota fica fora desses prazos. Não há TLS, keep-alive, streaming, transferência chunked ou suporte a multipart. O exemplo de eco aceita texto UTF-8.
 
 Este projeto é independente da Anthropic e do Sinatra.
+
+## Configuração do servidor
+
+Os métodos `run` e `run_with_timeouts` usam os limites padrão. Para personalizá-los, substitua a chamada a `app.run` pelo exemplo abaixo.
+
+```rust
+let config = rattlesnake::ServerConfig {
+    workers: 8,
+    per_minute: 300,
+    ..Default::default()
+};
+app.run_with_config(4567, config).unwrap();
+```
+
+Escolha de 1 a 128 threads e uma cota positiva de conexões. O padrão é 120 por IP de origem TCP em cada janela fixa de 60 segundos. Clientes locais geralmente compartilham a cota. O servidor ignora cabeçalhos de encaminhamento e conta cada conexão aceita antes de ler a requisição, inclusive em caso de erro. Ao exceder a cota, devolve 429 sem corpo e com `Retry-After` em segundos. Após registrar 4096 IPs na janela, recusa novos endereços até a renovação.
+
+As respostas HTTP, inclusive de erro, recebem por padrão `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` e `Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; object-src 'none'`. Cada cabeçalho definido pela aplicação tem prioridade. Para permitir frames da mesma origem, ajuste tanto X-Frame-Options quanto a diretiva frame-ancestors.
 
 ## Licença
 

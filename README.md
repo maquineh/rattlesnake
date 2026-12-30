@@ -186,7 +186,7 @@ HTTP responses, including errors, default to `X-Content-Type-Options: nosniff`, 
 
 ## Scope and limits
 
-Use trusted clients in a lab. Upstream [Rattle](https://github.com/anthropics/rattle) is an unaudited research preview. The full [native build](VALIDATION.md) is still pending.
+Use trusted clients in a lab. Upstream [Rattle](https://github.com/anthropics/rattle) is an unaudited research preview. The [native build](VALIDATION.md) passed on Linux x86-64 under WSL.
 
 The server listens on `127.0.0.1`, sends one response per connection and uses four worker threads by default. When all workers are busy, further connections wait. It implements a subset of HTTP/1.0 and HTTP/1.1 with request targets starting with `/` and bodies framed by `Content-Length`.
 

@@ -14,7 +14,7 @@ A versão 0.3.0 foi testada em Linux x86-64. A referência da linguagem é o [co
 | `make specs` | AnTT aceitou as 5 definições e os 10 lemas da especificação matemática, sem lacunas. |
 | `make syntax` | A gramática de referência aceitou os 11 arquivos e os 127 corpos de função. Cinco controles exercitaram aceitação e rejeição. |
 | `make plan` com Bazel 9.3.1 | O Bazel resolveu os quatro alvos e suas dependências com `--nobuild`. |
-| `make native` | Pendente. Faltou o compilador Rattle construído pelo bootstrap completo. |
+| `make native` | Passou na revisão `b765010` em Ubuntu WSL x86-64 com Bazel 9.3.1. As etapas 4 e 5 do bootstrap foram idênticas. Passaram os 41 testes nativos e as 121 conexões HTTP. |
 
 Também testamos a versão otimizada do núcleo e da demonstração básica. Os testes HTTP incluem ETag, filtros por caminho, override de método, cabeçalhos, requisição fragmentada, nomes acentuados, eco de 1 MiB, comprimento duplicado, corpo incompleto, limites de cabeçalho, erros de método e ausência de corpo em HEAD. Para rodá-los contra um binário específico, execute `python3 tests/http.py CAMINHO_DO_BINARIO`.
 
@@ -44,7 +44,7 @@ python3 -m pip install Pygments==2.21.0
 make syntax
 ```
 
-[policy/specs/Lib.antt](policy/specs/Lib.antt) modela a faixa de status, os bytes permitidos em valores de cabeçalho, a supressão do corpo, a decisão de retorno 304 e o acúmulo decimal limitado. [policy/src/lib.rt](policy/src/lib.rt) declara contratos que ligam essas decisões ao código executável. As duas verificações acima examinam a matemática e a sintaxe separadamente. Ainda falta demonstrar que a implementação satisfaz os contratos, além de verificar tipos, empréstimos e expansão de macros no compilador nativo.
+[policy/specs/Lib.antt](policy/specs/Lib.antt) modela a faixa de status, os bytes permitidos em valores de cabeçalho, a supressão do corpo, a decisão de retorno 304 e o acúmulo decimal limitado. [policy/src/lib.rt](policy/src/lib.rt) declara contratos que ligam essas decisões ao código executável. As duas verificações acima examinam a matemática e a sintaxe separadamente. A compilação nativa verifica contratos, tipos, empréstimos e expansão de macros. A verificação de sintaxe em `b765010` cobriu 11 arquivos e 138 corpos de função.
 
 ## Compilador Rattle e Bazel
 

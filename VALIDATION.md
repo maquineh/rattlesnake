@@ -18,7 +18,7 @@ The following results were recorded on Linux x86-64 during release preparation a
 | `make specs` | AnTT accepted all 5 definitions and 10 lemmas without holes. |
 | `make syntax` | The reference grammar accepted 11 files and 127 function bodies. Five controls covered acceptance and rejection. |
 | `make plan` with Bazel 9.3.1 | Bazel resolved four targets and their dependencies with `--nobuild`. |
-| `make native` | **Pending.** The fully bootstrapped Rattle compiler was unavailable. |
+| `make native` | Passed on revision `b765010` under Ubuntu WSL x86-64 with Bazel 9.3.1. Bootstrap stages 4 and 5 matched. All 41 native tests and 121 HTTP connections passed. |
 
 Optimized builds of the core and basic demo were also tested. HTTP coverage includes ETags, path filters, method overrides, headers, fragmented requests, accented names, a 1 MiB echo, duplicate lengths, incomplete bodies, header limits, method errors and bodyless HEAD responses. Run `python3 tests/http.py PATH_TO_BINARY` to check a specific binary.
 
@@ -48,7 +48,7 @@ python3 -m pip install Pygments==2.21.0
 make syntax
 ```
 
-[Lib.antt](policy/specs/Lib.antt) models status ranges, allowed header value bytes, body suppression, 304 decisions and bounded decimal accumulation. [lib.rt](policy/src/lib.rt) connects those decisions to executable code through contracts. The checks above examine mathematics and syntax separately. Proving that the implementation meets the contracts and checking types, borrows and macro expansion still require the native compiler.
+[Lib.antt](policy/specs/Lib.antt) models status ranges, allowed header value bytes, body suppression, 304 decisions and bounded decimal accumulation. [lib.rt](policy/src/lib.rt) connects those decisions to executable code through contracts. The checks above examine mathematics and syntax separately. The native build checks contracts, types, borrows and macro expansion. The syntax check on `b765010` covered 11 files and 138 function bodies.
 
 ## Rattle compiler and Bazel
 

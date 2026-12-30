@@ -165,7 +165,7 @@ Para testar a autenticação separadamente, use `make auth-test` e `make auth-li
 
 ## Alcance da versão 0.3.0
 
-Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A compilação nativa completa deste projeto ainda está pendente.
+Use em laboratório com clientes de confiança. O projeto original classifica o Rattle como prévia de pesquisa sem auditoria de segurança e desaconselha uso em produção. A [compilação nativa](VALIDACAO.md) passou no Linux x86-64 via WSL.
 
 O servidor escuta em `127.0.0.1`, envia uma resposta por conexão e usa quatro threads por padrão. Quando todas estão ocupadas, as próximas conexões aguardam. O protocolo implementado é um subconjunto de HTTP/1.0 e HTTP/1.1 com alvo iniciado em `/`, corpo delimitado por `Content-Length`, até 1 MiB de corpo, até 16 KiB de cabeçalhos incluindo a linha inicial, 100 campos e alvo de até 8 KiB. Os prazos de leitura da requisição e de escrita da resposta são de 5 segundos cada. Para alterá-los, use `app.run_with_timeouts(port, leitura, escrita)` com dois valores positivos de `std::time::Duration`. Cada prazo inclui cabeçalhos e corpo. O tempo de execução da rota fica fora desses prazos. Não há TLS, keep-alive, streaming, transferência chunked ou suporte a multipart. O exemplo de eco aceita texto UTF-8.
 
